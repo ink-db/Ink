@@ -78,14 +78,14 @@ Each record follows the segment header or preceding frame. The fixed frame overh
 ```text
 record_id      u64 little-endian
 timestamp      i64 little-endian
- table_len      u16 little-endian
- table_name     UTF-8 bytes
- author_pubkey  32 bytes
- flags          u8
- correction_of  u64 little-endian; all bits set when absent
- data_len       u32 little-endian
- data           payload bytes
- prev_hash      32 bytes
+table_len      u16 little-endian
+table_name     UTF-8 bytes
+author_pubkey  32 bytes
+flags          u8
+correction_of  u64 little-endian; all bits set when absent
+data_len       u32 little-endian
+data           payload bytes
+prev_hash      32 bytes
 ```
 
 The record hash and signature are excluded from their own hash input. `prev_hash` links each table to its preceding record. The first record in each table uses a zero hash.

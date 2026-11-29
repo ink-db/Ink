@@ -62,8 +62,8 @@ APPEND TO "<table>" { <json_object> } SIGNED WITH "<key_path>"
 
 **Examples**:
 ```sql
-APPEND TO "sales" { customer: "John", amount: 1500, currency: "USD" }
-APPEND TO "access_log" { user: "alice", action: "login", ip: "10.0.0.1" } SIGNED WITH "~/.ink/alice.pem"
+APPEND TO "sales" { "customer": "John", "amount": 1500, "currency": "USD" }
+APPEND TO "access_log" { "user": "alice", "action": "login", "ip": "10.0.0.1" } SIGNED WITH "~/.ink/alice.key"
 ```
 
 - The `SIGNED WITH` clause specifies the Ed25519 private key file. If omitted, Ink uses the default key configured in the environment or config file.
@@ -142,8 +142,8 @@ CORRECT record #<id> WITH { <json_object> }, reason: "<explanation>" SIGNED WITH
 
 **Examples**:
 ```sql
-CORRECT record #42 WITH { customer: "John", amount: 1200 }, reason: "typo in amount"
-CORRECT record #17 WITH { status: "refunded" }, reason: "customer requested refund on 2024-02-01"
+CORRECT record #42 WITH { "customer": "John", "amount": 1200 }, reason: "typo in amount"
+CORRECT record #17 WITH { "status": "refunded" }, reason: "customer requested refund on 2024-02-01"
 ```
 
 - Internally this appends a new record with `flags |= 0x01` (is_correction) and `correction_of = 42`.
@@ -335,11 +335,10 @@ IQL parser and evaluator errors use the following descriptions:
 
 | Error | Message |
 |---|---|
-| User writes `UPDATE ...` | `Error: UPDATE is not supported by Ink. Corrections are represented by appended CORRECT records.` |
-| User writes `DELETE ...` | `Error: DELETE is not supported by Ink. Records are permanent.` |
-| User writes `DROP TABLE ...` | `Error: DROP TABLE is not supported. Tables in Ink are immutable views over the log.` |
-| Record not found | `Error: Record #<id> does not exist in this database.` |
-| Table not found | `Error: Table "<name>" has no records yet.` |
-| Signature verification failure | `Error: Signature on record #<id> is invalid. The record may have been tampered with.` |
-| Authentication failure | `Error: Authentication failed: invalid credentials or unauthorized identity` |
-| Access denied (RBAC) | `Error: Access denied: insufficient permissions for target operation` |
+| User writes `UPDATE ...` | `UPDATE is not supported by Ink. Records are immutable. To correct a record, use: CORRECT record #<id> WITH { ... }, reason: "..."` |
+| User writes `DELETE ...` | `DELETE is not supported by Ink. Records cannot be erased. To supersede a record, append a correction with: CORRECT record #<id> WITH { ... }, reason: "..."` |
+| User writes `DROP TABLE ...` | `DROP TABLE is not supported by Ink. Tables in Ink are immutable views over the append-only log.` |
+| User writes `TRUNCATE ...` | `TRUNCATE is not supported by Ink. The database log is permanent and append-only.` |
+| User writes `ALTER TABLE ...` | `ALTER TABLE is not supported. Ink is schemaless; JSON payloads can have arbitrary keys.` |
+| Authentication required | `Access denied: authentication required (database has active access control)` |
+| Access denied (RBAC) | `Access denied: insufficient permissions for target operation` |

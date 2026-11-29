@@ -19,9 +19,8 @@ cargo build --workspace --release
 ```
 
 After compilation, the following binaries are available in `target/release/`:
-- `ink`: Command-line interface and TCP daemon (`ink-server`)
+- `ink`: Command-line interface, interactive client shell (`ink connect`), and TCP daemon (`ink serve`) from `ink-server`
 - `ink-browser`: Cross-platform desktop application (`ink-browser`)
-- `ink-client`: Standalone interactive client shell (`ink-client`)
 
 To verify the installation:
 
@@ -33,38 +32,37 @@ To verify the installation:
 
 ## 2. Quick Start with the CLI (`ink`)
 
-The `ink` CLI provides subcommands for identity generation, storage initialization, record appends, IQL execution, and cryptographic verification.
+The `ink` CLI provides subcommands for identity generation, storage initialization, record appends, IQL execution, access management, and cryptographic verification. The `--dir` (or `-d`) global flag specifies the database directory (defaulting to `./.ink_data`).
 
 ### Step 1: Generate an Author Keypair
 
-All operations in Ink are cryptographically signed. Generate an encrypted `.inkkey` keypair:
+All authenticated operations in Ink are cryptographically signed. Generate a new Ed25519 private key file:
 
 ```sh
-cargo run -p ink-server --bin ink -- keygen --output admin.inkkey
+cargo run -p ink-server --bin ink -- keygen --out admin.key
 ```
 
-You will be prompted to enter a passphrase. The resulting `.inkkey` file uses Argon2id key derivation and ChaCha20-Poly1305 authenticated encryption to protect the Ed25519 seed.
+This writes a 64-character hex Ed25519 seed to `admin.key` and prints the corresponding public key.
 
-For automated testing or development where passphrases are not required, an unencrypted 32-byte raw seed key can also be used (see `examples/demo-database/demo-admin.key`).
+For interactive remote connections and Ink Browser, passphrase-encrypted `.inkkey` files (Argon2id + ChaCha20-Poly1305) are also supported via `ink-client::key` and the GUI.
 
 ### Step 2: Initialize a New Database
 
 Create a new database directory with your keypair designated as the genesis administrator:
 
 ```sh
-cargo run -p ink-server --bin ink -- init --dir ./data --admin-key admin.inkkey
+cargo run -p ink-server --bin ink -- --dir ./data init --admin-key admin.key
 ```
 
-This creates `./data/ink.meta` and initializes the append-only access control table (`_ink_access`) with a genesis administrator grant.
+If `--admin-key` is omitted, `ink init` automatically generates a new keypair and saves it to `./data/admin.key` (or to the path given by `--admin-out`). This creates `./data/ink.meta` and seals the genesis administrator grant in `_ink_access` as Record `#0`.
 
 ### Step 3: Append Records
 
 Append JSON records to a table (tables are created automatically when the first record is appended):
 
 ```sh
-cargo run -p ink-server --bin ink -- append \
-  --dir ./data \
-  --key admin.inkkey \
+cargo run -p ink-server --bin ink -- --dir ./data append \
+  --key admin.key \
   --table orders \
   --data '{"order_id": 1001, "customer": "Acme Corp", "amount": 1250.50, "status": "completed"}'
 ```
@@ -77,22 +75,19 @@ Execute queries using the Ink Query Language (IQL):
 
 ```sh
 # Read all records from the orders table
-cargo run -p ink-server --bin ink -- query \
-  --dir ./data \
-  --key admin.inkkey \
-  -q 'READ FROM "orders"'
+cargo run -p ink-server --bin ink -- --dir ./data query \
+  --key admin.key \
+  'READ FROM "orders"'
 
 # Filter records with conditions
-cargo run -p ink-server --bin ink -- query \
-  --dir ./data \
-  --key admin.inkkey \
-  -q 'READ FROM "orders" WHERE amount > 1000 ORDER BY amount DESC'
+cargo run -p ink-server --bin ink -- --dir ./data query \
+  --key admin.key \
+  'READ FROM "orders" WHERE amount > 1000 ORDER BY amount DESC'
 
 # Calculate aggregations
-cargo run -p ink-server --bin ink -- query \
-  --dir ./data \
-  --key admin.inkkey \
-  -q 'SUM amount FROM "orders"'
+cargo run -p ink-server --bin ink -- --dir ./data query \
+  --key admin.key \
+  'SUM amount FROM "orders"'
 ```
 
 ### Step 5: Issue a Correction
@@ -100,10 +95,9 @@ cargo run -p ink-server --bin ink -- query \
 Because Ink is strictly append-only, existing records cannot be modified or deleted. To rectify inaccurate data, append a signed correction record:
 
 ```sh
-cargo run -p ink-server --bin ink -- query \
-  --dir ./data \
-  --key admin.inkkey \
-  -q 'CORRECT record #1 WITH {"order_id": 1001, "customer": "Acme Corp", "amount": 1200.00, "status": "adjusted"}, reason: "settlement discount applied"'
+cargo run -p ink-server --bin ink -- --dir ./data query \
+  --key admin.key \
+  'CORRECT record #1 WITH {"order_id": 1001, "customer": "Acme Corp", "amount": 1200.00, "status": "adjusted"}, reason: "settlement discount applied"'
 ```
 
 ### Step 6: Trace Record History
@@ -111,10 +105,9 @@ cargo run -p ink-server --bin ink -- query \
 Inspect the complete audit trail of an entity through its lifecycle:
 
 ```sh
-cargo run -p ink-server --bin ink -- query \
-  --dir ./data \
-  --key admin.inkkey \
-  -q 'HISTORY OF record #1'
+cargo run -p ink-server --bin ink -- --dir ./data query \
+  --key admin.key \
+  'HISTORY OF record #1'
 ```
 
 This returns both the original record and the subsequent correction, showing timestamps, author signatures, and the recorded business reason.
@@ -124,7 +117,7 @@ This returns both the original record and the subsequent correction, showing tim
 Verify that records have not been altered, deleted, or reordered on disk:
 
 ```sh
-cargo run -p ink-server --bin ink -- verify --dir ./data
+cargo run -p ink-server --bin ink -- --dir ./data verify
 ```
 
 The verifier traverses every segment frame, recomputes BLAKE3 hash chains, validates Ed25519 signatures, and verifies consistency with the global Merkle tree head.
@@ -196,18 +189,18 @@ Ink supports client-server operations over the binary Ink Wire Protocol (IWP).
 
 ### Starting the TCP Server
 
-Start `ink-server` listening on a TCP address:
+Start `ink-server` listening on a TCP address (default `0.0.0.0:7777`):
 
 ```sh
-cargo run -p ink-server --bin ink -- serve --dir ./data --bind 127.0.0.1:7443
+cargo run -p ink-server --bin ink -- --dir ./data serve --bind 127.0.0.1:7777
 ```
 
-### Connecting with the Interactive Shell (`ink-client`)
+### Connecting with the Interactive Shell (`ink connect`)
 
-In a separate terminal, launch the interactive shell:
+In a separate terminal, launch the interactive shell (`ink-client` shell via `ink connect`):
 
 ```sh
-cargo run -p ink-client -- --connect 127.0.0.1:7443 --key admin.inkkey
+cargo run -p ink-server --bin ink -- connect --host 127.0.0.1:7777 --key admin.key
 ```
 
 Once connected, the shell provides an interactive prompt with history and command completion:
@@ -235,18 +228,28 @@ Ink enforces role-based access control (RBAC) stored as immutable records in the
 
 ### Granting Access
 
-An administrator can grant access to another user's public key using IQL or the CLI:
+An administrator can grant access to another user's public key using the `ink access grant` command:
 
-```sql
-GRANT writer ON "orders" TO "3b6a2...pubkey" WITH label: "bob", expires: 1735689600000000
+```sh
+cargo run -p ink-server --bin ink -- --dir ./data access grant \
+  --admin-key admin.key \
+  --subject-key 3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29 \
+  --label bob \
+  --role writer \
+  --table orders
 ```
 
 ### Revoking Access
 
 To revoke permissions:
 
-```sql
-REVOKE writer ON "orders" FROM "3b6a2...pubkey", reason: "project reassignment"
+```sh
+cargo run -p ink-server --bin ink -- --dir ./data access revoke \
+  --admin-key admin.key \
+  --subject-key 3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29 \
+  --role writer \
+  --table orders \
+  --reason "project reassignment"
 ```
 
 ---
