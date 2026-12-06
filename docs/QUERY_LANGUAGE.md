@@ -66,8 +66,8 @@ APPEND TO "sales" { "customer": "John", "amount": 1500, "currency": "USD" }
 APPEND TO "access_log" { "user": "alice", "action": "login", "ip": "10.0.0.1" } SIGNED WITH "~/.ink/alice.key"
 ```
 
-- The `SIGNED WITH` clause specifies the Ed25519 private key file. If omitted, Ink uses the default key configured in the environment or config file.
-- Table names are created implicitly when the first record is appended.
+- The `SIGNED WITH` clause specifies the Ed25519 private key file for local execution only; remote TCP sessions reject `SIGNED WITH` and must use the two-step `AppendInit`/`AppendCommit` protocol.
+- Table names must consist solely of ASCII alphanumeric characters, `_`, and `-` (`[a-zA-Z0-9_-]`), and are created implicitly when the first record is appended.
 
 ---
 

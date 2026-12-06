@@ -57,7 +57,7 @@ The codec recognizes replication frame identifiers. The current workspace does n
 
 `HELLO_REQ` encodes a 32-byte client public key, a 16-bit protocol version, and 32-bit capability flags. `CHALLENGE` encodes a 16-byte database ID, a 32-byte nonce, a 16-byte session ID, and a 32-bit timeout. `AUTH_RESP` carries the session ID and a 64-byte Ed25519 signature. `AUTH_OK` carries the session ID, server version, and a length-prefixed roles JSON string. `AUTH_FAIL` carries a 16-bit error code and a length-prefixed UTF-8 reason.
 
-The challenge digest binds the database ID, session ID, and server nonce under the `INK-AUTH-v1` domain tag. The current TCP transport does not provide TLS channel binding or transport encryption.
+The challenge digest binds the database ID, session ID, server nonce, and leaf TLS certificate BLAKE3 hash (or zeros on plain TCP) under the `INK-AUTH-v1` domain tag. When `--tls-cert` and `--tls-key` are configured on `ink serve` (and via `Connection::connect_tls` on the client), the transport uses `tokio-rustls` for TLS encryption and certificate-hash channel binding. Pre-authentication frames are bounded to 4 KiB, and authenticated sessions enforce idle timeouts, per-IP limits, and bounded query execution.
 
 ## Query and append messages
 
@@ -67,7 +67,7 @@ The append exchange is represented by `APPEND_INIT`, `APPEND_CHALLENGE`, and `AP
 
 ## Merkle proof messages
 
-`TREE_HEAD_REQ` and `TREE_HEAD_RESP` carry the tree size and current root hash. `PROOF_REQ` and `PROOF_RESP` encode record inclusion proof data. The codec defines these message types; availability through a server connection depends on the corresponding server handler.
+`TREE_HEAD_REQ` and `TREE_HEAD_RESP` carry the tree size and current root hash. `PROOF_REQ` and `PROOF_RESP` encode record inclusion proof data. Both endpoints enforce `Role::Reader` ACL authorization on the requested table (and verify record table ownership in `PROOF_REQ`).
 
 ## Message encoding details
 
