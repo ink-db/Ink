@@ -22,7 +22,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::Framed;
 
@@ -181,8 +181,28 @@ const RATE_LIMITER_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_MAX_QUERY_ROWS: usize = 10_000;
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn prune_expired_leases(leases: &mut HashMap<[u8; 16], AppendLease>, now: Instant) {
-    leases.retain(|_, lease| now <= lease.expires_at);
+struct LeaseStore {
+    leases: HashMap<[u8; 16], AppendLease>,
+    next_reserved_id: Option<u64>,
+    pending_table_hashes: HashMap<String, [u8; 32]>,
+}
+
+impl LeaseStore {
+    fn new() -> Self {
+        Self {
+            leases: HashMap::new(),
+            next_reserved_id: None,
+            pending_table_hashes: HashMap::new(),
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.leases.retain(|_, lease| now <= lease.expires_at);
+        if self.leases.is_empty() {
+            self.next_reserved_id = None;
+            self.pending_table_hashes.clear();
+        }
+    }
 }
 
 fn prune_rate_limiter(
@@ -227,7 +247,8 @@ impl Drop for IpConnGuard {
 /// Ink TCP server daemon instance.
 pub struct TcpDaemon {
     store: Arc<RwLock<Store>>,
-    leases: Arc<Mutex<HashMap<[u8; 16], AppendLease>>>,
+    leases: Arc<Mutex<LeaseStore>>,
+    commit_notify: Arc<Notify>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
     ip_conns: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
     bind_addr: String,
@@ -245,7 +266,8 @@ impl TcpDaemon {
     pub fn new(store: Store, bind_addr: String, max_unauth_conns: usize) -> Self {
         Self {
             store: Arc::new(RwLock::new(store)),
-            leases: Arc::new(Mutex::new(HashMap::new())),
+            leases: Arc::new(Mutex::new(LeaseStore::new())),
+            commit_notify: Arc::new(Notify::new()),
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
             ip_conns: Arc::new(Mutex::new(HashMap::new())),
             bind_addr,
@@ -327,13 +349,20 @@ impl TcpDaemon {
         let auth_sem = Arc::new(Semaphore::new(self.max_auth_conns));
 
         let leases_cleanup = self.leases.clone();
+        let notify_cleanup = self.commit_notify.clone();
         let limiter_cleanup = self.rate_limiter.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             loop {
                 interval.tick().await;
                 let now = Instant::now();
-                prune_expired_leases(&mut *leases_cleanup.lock().await, now);
+                let mut guard = leases_cleanup.lock().await;
+                let prev_len = guard.leases.len();
+                guard.prune_expired(now);
+                if guard.leases.len() < prev_len {
+                    notify_cleanup.notify_waiters();
+                }
+                drop(guard);
                 prune_rate_limiter(
                     &mut *limiter_cleanup.lock().await,
                     now,
@@ -381,6 +410,7 @@ impl TcpDaemon {
 
             let store_clone = self.store.clone();
             let leases_clone = self.leases.clone();
+            let commit_notify_clone = self.commit_notify.clone();
             let rate_limiter_clone = self.rate_limiter.clone();
             let auth_sem_clone = auth_sem.clone();
             let idle_timeout = self.idle_timeout;
@@ -395,6 +425,7 @@ impl TcpDaemon {
                     peer_addr,
                     store_clone,
                     leases_clone,
+                    commit_notify_clone,
                     rate_limiter_clone,
                     permit,
                     auth_sem_clone,
@@ -430,7 +461,8 @@ async fn handle_client(
     stream: TcpStream,
     peer_addr: SocketAddr,
     store: Arc<RwLock<Store>>,
-    leases: Arc<Mutex<HashMap<[u8; 16], AppendLease>>>,
+    leases: Arc<Mutex<LeaseStore>>,
+    commit_notify: Arc<Notify>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
     unauth_permit: tokio::sync::OwnedSemaphorePermit,
     auth_sem: Arc<Semaphore>,
@@ -651,8 +683,32 @@ async fn handle_client(
                     continue;
                 }
 
-                let next_id = st.next_global_id();
-                let prev_hash = st.last_hash_for_table(&init.table_name);
+                let mut leases_guard = leases.lock().await;
+                let now_inst = Instant::now();
+                leases_guard.prune_expired(now_inst);
+                session_leases.retain(|tok| leases_guard.leases.contains_key(tok));
+
+                if session_leases.len() >= MAX_SESSION_LEASES
+                    || leases_guard.leases.len() >= MAX_GLOBAL_LEASES
+                {
+                    drop(leases_guard);
+                    drop(st);
+                    let fail = AuthFailMsg {
+                        error_code: ErrorCode::RateLimited.as_u16(),
+                        reason: "Too many active append leases".into(),
+                    };
+                    framed.send(fail.to_frame(stream_id)?).await?;
+                    continue;
+                }
+
+                let next_id = leases_guard
+                    .next_reserved_id
+                    .unwrap_or_else(|| st.next_global_id());
+                let prev_hash = leases_guard
+                    .pending_table_hashes
+                    .get(&init.table_name)
+                    .copied()
+                    .unwrap_or_else(|| st.last_hash_for_table(&init.table_name));
                 let canonical_record_hash = compute_record_hash(
                     next_id,
                     now,
@@ -669,32 +725,20 @@ async fn handle_client(
 
                 let lease = AppendLease {
                     _lease_token: lease_token,
-                    table_name: init.table_name,
+                    table_name: init.table_name.clone(),
                     author: client_pubkey,
                     record_id: next_id,
                     timestamp_us: now,
                     _canonical_record_hash: canonical_record_hash,
                     data: json_data.to_vec(),
-                    expires_at: Instant::now() + Duration::from_millis(2000),
+                    expires_at: now_inst + Duration::from_millis(2000),
                 };
 
-                let mut leases_guard = leases.lock().await;
-                let now_inst = Instant::now();
-                prune_expired_leases(&mut leases_guard, now_inst);
-                session_leases.retain(|tok| leases_guard.contains_key(tok));
-
-                if session_leases.len() >= MAX_SESSION_LEASES || leases_guard.len() >= MAX_GLOBAL_LEASES {
-                    drop(leases_guard);
-                    drop(st);
-                    let fail = AuthFailMsg {
-                        error_code: ErrorCode::RateLimited.as_u16(),
-                        reason: "Too many active append leases".into(),
-                    };
-                    framed.send(fail.to_frame(stream_id)?).await?;
-                    continue;
-                }
-
-                leases_guard.insert(lease_token, lease);
+                leases_guard.next_reserved_id = Some(next_id + 1);
+                leases_guard
+                    .pending_table_hashes
+                    .insert(init.table_name, canonical_record_hash);
+                leases_guard.leases.insert(lease_token, lease);
                 session_leases.insert(lease_token);
                 drop(leases_guard);
                 drop(st);
@@ -712,11 +756,20 @@ async fn handle_client(
             FrameType::AppendCommit => {
                 let commit = AppendCommitMsg::from_payload(&frame.payload)?;
 
-                let lease = leases.lock().await.remove(&commit.lease_token);
+                let lease = {
+                    let mut guard = leases.lock().await;
+                    let removed = guard.leases.remove(&commit.lease_token);
+                    if guard.leases.is_empty() {
+                        guard.next_reserved_id = None;
+                        guard.pending_table_hashes.clear();
+                    }
+                    removed
+                };
                 session_leases.remove(&commit.lease_token);
                 let lease = match lease {
                     Some(l) => {
                         if Instant::now() > l.expires_at {
+                            commit_notify.notify_waiters();
                             let fail = AuthFailMsg {
                                 error_code: ErrorCode::LeaseExpired.as_u16(),
                                 reason: "Append lease expired".into(),
@@ -736,15 +789,30 @@ async fn handle_client(
                     }
                 };
 
+                loop {
+                    let next_id = store.read().await.next_global_id();
+                    if next_id >= lease.record_id {
+                        break;
+                    }
+                    let remaining = lease.expires_at.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(remaining, commit_notify.notified()).await;
+                }
+
                 let mut st = store.write().await;
-                match st.append_signed_with_signature(
+                let commit_res = st.append_signed_with_signature(
                     &lease.table_name,
                     &lease.data,
                     lease.author,
                     commit.signature,
                     lease.record_id,
                     lease.timestamp_us,
-                ) {
+                );
+                drop(st);
+                commit_notify.notify_waiters();
+                match commit_res {
                     Ok(rec) => {
                         let conf_row = RowDataMsg {
                             row_id: rec.id,
@@ -1067,8 +1135,8 @@ mod tests {
     #[test]
     fn test_prune_expired_leases() {
         let now = Instant::now();
-        let mut leases = HashMap::new();
-        leases.insert(
+        let mut lease_store = LeaseStore::new();
+        lease_store.leases.insert(
             [1u8; 16],
             AppendLease {
                 _lease_token: [1u8; 16],
@@ -1081,7 +1149,7 @@ mod tests {
                 expires_at: now - Duration::from_millis(10),
             },
         );
-        leases.insert(
+        lease_store.leases.insert(
             [2u8; 16],
             AppendLease {
                 _lease_token: [2u8; 16],
@@ -1095,9 +1163,9 @@ mod tests {
             },
         );
 
-        prune_expired_leases(&mut leases, now);
-        assert_eq!(leases.len(), 1);
-        assert!(leases.contains_key(&[2u8; 16]));
+        lease_store.prune_expired(now);
+        assert_eq!(lease_store.leases.len(), 1);
+        assert!(lease_store.leases.contains_key(&[2u8; 16]));
     }
 
     #[test]

@@ -325,3 +325,34 @@ async fn test_query_row_limit_enforced() {
     let ok = conn.query("READ FROM \"sales\" LIMIT 2").await.unwrap();
     assert_eq!(ok.rows_returned, 2);
 }
+
+#[tokio::test]
+async fn test_concurrent_append_init_commit() {
+    let dir = tempdir().unwrap();
+    let admin_kp = Keypair::generate();
+    let (mut store, _) = Store::init_with_admin(dir.path(), Some(admin_kp.clone())).unwrap();
+    store
+        .grant(
+            &admin_kp,
+            admin_kp.public_key(),
+            "admin",
+            Role::Writer,
+            vec!["sales".to_string()],
+            None,
+        )
+        .unwrap();
+
+    let (addr, _task) = TcpDaemon::start(store, "127.0.0.1:0", 50).await.unwrap();
+    let addr_str = addr.to_string();
+
+    let mut conn1 = Connection::connect(&addr_str, &admin_kp, None).await.unwrap();
+    let mut conn2 = Connection::connect(&addr_str, &admin_kp, None).await.unwrap();
+
+    let (r1, r2) = tokio::join!(
+        conn1.append("sales", "{\"seq\": 1}"),
+        conn2.append("sales", "{\"seq\": 2}")
+    );
+    let a1 = r1.expect("concurrent append 1 should succeed");
+    let a2 = r2.expect("concurrent append 2 should succeed");
+    assert_ne!(a1.record_id, a2.record_id);
+}
