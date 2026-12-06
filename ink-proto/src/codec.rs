@@ -6,6 +6,8 @@ use bytes::{Buf, BufMut, BytesMut};
 use crc32fast::Hasher;
 use tokio_util::codec::{Decoder, Encoder};
 
+const MAX_RESERVE_CHUNK: usize = 64 * 1024;
+
 /// Tokio-compatible codec for encoding and decoding IWP binary frames over TCP/TLS streams.
 #[derive(Debug, Default, Clone)]
 pub struct FrameCodec {
@@ -55,8 +57,8 @@ impl Decoder for FrameCodec {
 
         let total_frame_size = HEADER_SIZE + header.payload_len as usize + TRAILER_SIZE;
         if src.len() < total_frame_size {
-            // Reserve remaining buffer capacity to avoid incremental re-allocations
-            src.reserve(total_frame_size - src.len());
+            let needed = total_frame_size - src.len();
+            src.reserve(needed.min(MAX_RESERVE_CHUNK));
             return Ok(None);
         }
 
@@ -144,5 +146,26 @@ mod tests {
         assert_eq!(decoded.header.stream_id, 7);
         assert_eq!(decoded.payload, payload);
         assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn test_codec_preauth_limit_and_bounded_reserve() {
+        let mut preauth_codec = FrameCodec::with_max_payload(4096);
+        let oversized_hdr = FrameHeader::new(FrameType::HelloReq, 0, 0, 4097).unwrap();
+        let mut buf = BytesMut::from(&oversized_hdr.encode()[..]);
+        let err = preauth_codec.decode(&mut buf).unwrap_err();
+        assert!(matches!(
+            err,
+            ProtoError::PayloadTooLarge {
+                length: 4097,
+                max: 4096
+            }
+        ));
+
+        let mut full_codec = FrameCodec::new();
+        let huge_hdr = FrameHeader::new(FrameType::QueryReq, 0, 1, MAX_PAYLOAD_SIZE).unwrap();
+        let mut partial = BytesMut::from(&huge_hdr.encode()[..]);
+        assert!(full_codec.decode(&mut partial).unwrap().is_none());
+        assert!(partial.capacity() <= HEADER_SIZE + MAX_RESERVE_CHUNK + 64);
     }
 }

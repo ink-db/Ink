@@ -336,7 +336,7 @@ async fn handle_client(
         None => (ServerStream::Plain(stream), [0u8; 32]),
     };
 
-    let mut framed = Framed::new(client_stream, FrameCodec::new());
+    let mut framed = Framed::new(client_stream, FrameCodec::with_max_payload(4096));
 
     // Step 1: Handshake within 5,000 ms timeout
     let handshake_res = tokio::time::timeout(
@@ -370,6 +370,8 @@ async fn handle_client(
             return Ok(());
         }
     };
+
+    framed.codec_mut().max_payload_size = ink_proto::MAX_PAYLOAD_SIZE;
 
     // Client authenticated! Process request stream.
     while let Some(frame_res) = framed.next().await {
