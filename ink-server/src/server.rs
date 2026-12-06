@@ -205,6 +205,14 @@ impl LeaseStore {
     }
 }
 
+fn sanitize_log(input: &str) -> String {
+    input
+        .chars()
+        .take(256)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 fn prune_rate_limiter(
     limiter: &mut HashMap<std::net::IpAddr, IpTracker>,
     now: Instant,
@@ -436,7 +444,7 @@ impl TcpDaemon {
                 )
                 .await
                 {
-                    eprintln!("Session [{}] error: {}", peer_addr, e);
+                    eprintln!("Session [{}] error: {}", peer_addr, sanitize_log(&e.to_string()));
                 }
             });
         }
@@ -635,15 +643,20 @@ async fn handle_client(
                     }
                     Err(e) => {
                         let err_str = e.to_string();
-                        let error_code = if err_str.contains("Access denied") {
-                            ErrorCode::AccessDenied.as_u16()
+                        eprintln!(
+                            "Session [{}] query error: {}",
+                            peer_addr,
+                            sanitize_log(&err_str)
+                        );
+                        let (error_code, reason) = if err_str.contains("Access denied") {
+                            (ErrorCode::AccessDenied.as_u16(), "Access denied".to_string())
                         } else {
-                            ErrorCode::QueryExecFailed.as_u16()
+                            (
+                                ErrorCode::QueryExecFailed.as_u16(),
+                                "Query execution failed".to_string(),
+                            )
                         };
-                        let fail = AuthFailMsg {
-                            error_code,
-                            reason: err_str,
-                        };
+                        let fail = AuthFailMsg { error_code, reason };
                         framed.send(fail.to_frame(stream_id)?).await?;
                     }
                 }
@@ -662,10 +675,7 @@ async fn handle_client(
                     drop(st);
                     let fail = AuthFailMsg {
                         error_code: ErrorCode::AccessDenied.as_u16(),
-                        reason: format!(
-                            "Access denied: insufficient permissions to write to '{}'",
-                            init.table_name
-                        ),
+                        reason: "Access denied".into(),
                     };
                     framed.send(fail.to_frame(stream_id)?).await?;
                     continue;
@@ -675,9 +685,14 @@ async fn handle_client(
                 let json_data = init.data_json.as_bytes();
                 if let Err(e) = serde_json::from_slice::<serde_json::Value>(json_data) {
                     drop(st);
+                    eprintln!(
+                        "Session [{}] invalid JSON payload: {}",
+                        peer_addr,
+                        sanitize_log(&e.to_string())
+                    );
                     let fail = AuthFailMsg {
                         error_code: ErrorCode::PayloadValidationError.as_u16(),
-                        reason: format!("Invalid JSON payload: {}", e),
+                        reason: "Invalid JSON payload".into(),
                     };
                     framed.send(fail.to_frame(stream_id)?).await?;
                     continue;
@@ -835,9 +850,14 @@ async fn handle_client(
                             .await?;
                     }
                     Err(e) => {
+                        eprintln!(
+                            "Session [{}] commit failed: {}",
+                            peer_addr,
+                            sanitize_log(&e.to_string())
+                        );
                         let fail = AuthFailMsg {
                             error_code: ErrorCode::InvalidSignature.as_u16(),
-                            reason: format!("Failed to commit record: {}", e),
+                            reason: "Failed to commit record".into(),
                         };
                         framed.send(fail.to_frame(stream_id)?).await?;
                     }
@@ -912,9 +932,14 @@ async fn handle_client(
                         framed.send(resp.to_frame(stream_id)?).await?;
                     }
                     Err(e) => {
+                        eprintln!(
+                            "Session [{}] proof generation failed: {}",
+                            peer_addr,
+                            sanitize_log(&e.to_string())
+                        );
                         let fail = AuthFailMsg {
                             error_code: ErrorCode::QueryExecFailed.as_u16(),
-                            reason: format!("Proof generation failed: {}", e),
+                            reason: "Proof generation failed".into(),
                         };
                         framed.send(fail.to_frame(stream_id)?).await?;
                     }
@@ -1192,5 +1217,17 @@ mod tests {
         assert!(!limiter.contains_key(&stale_ip));
         assert_eq!(limiter.len(), 1);
         assert!(limiter.contains_key(&active_ip_2));
+    }
+
+    #[test]
+    fn test_sanitize_log_strips_control_chars_and_truncates() {
+        let dirty = "bad\ninput\r\x1b[31mred";
+        let clean = sanitize_log(dirty);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\x1b'));
+
+        let long = "a".repeat(500);
+        assert_eq!(sanitize_log(&long).len(), 256);
     }
 }
