@@ -29,3 +29,4 @@
 | [0025](./0025-browser-remote-backend.md) | Ink Browser remote TCP backend | 2026-12-06 | Desktop / Network |
 | [0026](./0026-remote-backend-e2e-and-correction-metadata.md) | RemoteBackend E2E integration and correction metadata | 2026-12-06 | Desktop / Network / Testing |
 | [0027](./0027-ink-builder-release-workflow.md) | Ink Builder multi-platform release workflow | 2026-12-06 | Maintenance / CI |
+| [0028](./0028-storage-read-batching-and-query-fastpaths.md) | Segment handle reuse, single-buffer reads, and O(1) query fast paths | 2026-12-06 | Storage / Query |
