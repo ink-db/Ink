@@ -1,0 +1,121 @@
+//! End-to-end integration tests for RemoteBackend against a live TcpDaemon.
+
+use ink_browser::backend::Backend;
+use ink_browser::RemoteBackend;
+use ink_core::auth::Role;
+use ink_core::{Keypair, Store};
+use ink_query::QueryResult;
+use ink_server::TcpDaemon;
+use tempfile::tempdir;
+
+#[test]
+fn test_remote_backend_end_to_end() {
+    let dir = tempdir().expect("tempdir");
+    let admin_kp = Keypair::generate();
+    let (mut store, _) =
+        Store::init_with_admin(dir.path(), Some(admin_kp.clone())).expect("init store");
+
+    store
+        .grant(
+            &admin_kp,
+            admin_kp.public_key(),
+            "admin",
+            Role::Writer,
+            vec!["*".into()],
+            None,
+        )
+        .expect("grant writer");
+    store
+        .grant(
+            &admin_kp,
+            admin_kp.public_key(),
+            "admin",
+            Role::Reader,
+            vec!["*".into()],
+            None,
+        )
+        .expect("grant reader");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let (addr, server_handle) = rt.block_on(async {
+        TcpDaemon::start(store, "127.0.0.1:0", 20)
+            .await
+            .expect("start TcpDaemon")
+    });
+
+    let backend = RemoteBackend::connect(&addr.ip().to_string(), addr.port(), false, admin_kp)
+        .expect("RemoteBackend connect");
+
+    assert!(backend.session_info().is_admin());
+    assert!(backend.session_info().latency_ms.is_some());
+
+    let appended = backend
+        .append_record(
+            "orders",
+            serde_json::json!({ "customer": "Acme", "amount": 250 }),
+        )
+        .expect("append_record");
+
+    let corr = backend
+        .correct_record(
+            appended.id,
+            serde_json::json!({ "customer": "Acme Corp", "amount": 300 }),
+            "updated amount",
+        )
+        .expect("correct_record");
+    assert!(corr.id > appended.id);
+
+    let tables = backend.list_tables().expect("list_tables");
+    assert!(tables
+        .iter()
+        .any(|t| t.name == "orders" && t.record_count == 2));
+
+    let page = backend
+        .read_page("orders", None, None, 50, 0)
+        .expect("read_page");
+    assert_eq!(page.total_records, 2);
+    assert_eq!(page.records.len(), 2);
+    assert!(!page.records[0].is_correction);
+    assert!(page.records[1].is_correction);
+    assert_eq!(page.records[1].correction_of, Some(appended.id));
+
+    let fetched = backend.get_record(corr.id).expect("get_record");
+    assert_eq!(fetched.id, corr.id);
+    assert_eq!(fetched.table, "orders");
+
+    let history = backend.get_history(appended.id).expect("get_history");
+    assert_eq!(history.len(), 2);
+
+    let verify = backend.verify(Some("orders")).expect("verify");
+    assert!(verify.is_valid);
+    assert_eq!(verify.records_checked, 2);
+
+    let head = backend.get_tree_head().expect("get_tree_head");
+    assert!(head.tree_size >= 5);
+
+    let proof = backend
+        .get_inclusion_proof(appended.id)
+        .expect("get_inclusion_proof");
+    assert_eq!(proof.record_id, appended.id);
+
+    let status = backend.get_status().expect("get_status");
+    assert!(status.record_count >= 5);
+    assert!(status.table_count >= 2);
+
+    let grants = backend.list_access().expect("list_access");
+    assert_eq!(grants.len(), 3);
+
+    match backend
+        .execute_iql("COUNT FROM \"orders\"")
+        .expect("execute_iql")
+    {
+        QueryResult::Scalar(n) => assert!((n - 2.0).abs() < f64::EPSILON),
+        other => panic!("Expected Scalar(2), got {other:?}"),
+    }
+
+    server_handle.abort();
+}

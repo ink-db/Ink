@@ -27,3 +27,5 @@
 | [0023](./0023-tcp-nodelay-and-ping-latency.md) | TCP_NODELAY, zero-allocation pong, and query flush batching | 2026-12-06 | Network |
 | [0024](./0024-remove-numbered-comments.md) | Remove numbered inline comments | 2026-12-06 | Maintenance |
 | [0025](./0025-browser-remote-backend.md) | Ink Browser remote TCP backend | 2026-12-06 | Desktop / Network |
+| [0026](./0026-remote-backend-e2e-and-correction-metadata.md) | RemoteBackend E2E integration and correction metadata | 2026-12-06 | Desktop / Network / Testing |
+| [0027](./0027-ink-builder-release-workflow.md) | Ink Builder multi-platform release workflow | 2026-12-06 | Maintenance / CI |

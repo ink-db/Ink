@@ -38,4 +38,5 @@ rfd.workspace = true
 fs2.workspace = true
 
 [dev-dependencies]
+ink-server = { path = "../ink-server" }
 tempfile.workspace = true

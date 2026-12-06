@@ -632,6 +632,8 @@ fn query_result_to_rows(qr: ink_query::QueryResult) -> (Vec<String>, Vec<serde_j
                         "id": r.id,
                         "timestamp": r.timestamp,
                         "author": r.author,
+                        "is_correction": r.is_correction,
+                        "correction_of": r.correction_of,
                         "data": r.data,
                         "hash": r.hash,
                     })

@@ -527,6 +527,11 @@ fn row_json_to_record_detail(table: &str, row: &serde_json::Value) -> RecordDeta
     let record_hash = decode_hex_32(hash_str);
     let parsed_data = row.get("data").cloned().unwrap_or(serde_json::Value::Null);
     let data_json = parsed_data.to_string();
+    let is_correction = row
+        .get("is_correction")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let correction_of = row.get("correction_of").and_then(|v| v.as_u64());
 
     RecordDetail {
         id,
@@ -535,9 +540,9 @@ fn row_json_to_record_detail(table: &str, row: &serde_json::Value) -> RecordDeta
         author,
         author_hex,
         author_label: None,
-        flags: 0,
-        is_correction: false,
-        correction_of: None,
+        flags: if is_correction { 0x01 } else { 0 },
+        is_correction,
+        correction_of,
         prev_hash: [0u8; 32],
         record_hash,
         signature: [0u8; 64],
