@@ -245,3 +245,48 @@ async fn test_idle_timeout_and_per_ip_connection_limit() {
     assert!(conn1.ping().await.is_err());
     assert!(conn2.ping().await.is_err());
 }
+
+#[tokio::test]
+async fn test_tree_head_and_proof_acl_enforcement() {
+    let dir = tempdir().unwrap();
+    let admin_kp = Keypair::generate();
+    let alice_kp = Keypair::generate();
+    let (mut store, _) = Store::init_with_admin(dir.path(), Some(admin_kp.clone())).unwrap();
+
+    let payroll_rec = store
+        .append_signed("payroll", b"{\"salary\": 5000}", Some(&admin_kp))
+        .unwrap();
+    let sales_rec = store
+        .append_signed("sales", b"{\"amount\": 100}", Some(&admin_kp))
+        .unwrap();
+
+    store
+        .grant(
+            &admin_kp,
+            alice_kp.public_key(),
+            "alice",
+            Role::Reader,
+            vec!["sales".to_string()],
+            None,
+        )
+        .unwrap();
+
+    let (addr, _task) = TcpDaemon::start(store, "127.0.0.1:0", 50).await.unwrap();
+    let mut conn = Connection::connect(&addr.to_string(), &alice_kp, None)
+        .await
+        .unwrap();
+
+    assert!(conn.get_tree_head("sales").await.is_ok());
+    assert!(conn.get_proof("sales", sales_rec.id).await.is_ok());
+
+    assert!(conn.get_tree_head("payroll").await.is_err());
+    assert!(conn.get_proof("payroll", payroll_rec.id).await.is_err());
+    assert!(
+        conn.get_proof("sales", payroll_rec.id).await.is_err(),
+        "ProofReq must reject record_id belonging to a different table"
+    );
+    assert!(
+        conn.get_proof("sales", 0).await.is_err(),
+        "ProofReq must reject _ink_access record when requesting sales"
+    );
+}

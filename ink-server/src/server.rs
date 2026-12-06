@@ -734,7 +734,17 @@ async fn handle_client(
             }
 
             FrameType::TreeHeadReq => {
+                let tree_req = ink_proto::TreeHeadReqMsg::from_payload(&frame.payload)?;
                 let st = store.lock().await;
+                if !st.is_authorized(&client_pubkey, Role::Reader, &tree_req.table_name) {
+                    drop(st);
+                    let fail = AuthFailMsg {
+                        error_code: ErrorCode::AccessDenied.as_u16(),
+                        reason: "Access denied".into(),
+                    };
+                    framed.send(fail.to_frame(stream_id)?).await?;
+                    continue;
+                }
                 let (tree_size, root_hash) = st.tree_head_info();
                 drop(st);
                 let resp = TreeHeadRespMsg {
@@ -747,6 +757,31 @@ async fn handle_client(
             FrameType::ProofReq => {
                 let proof_req = ink_proto::ProofReqMsg::from_payload(&frame.payload)?;
                 let st = store.lock().await;
+                if !st.is_authorized(&client_pubkey, Role::Reader, &proof_req.table_name) {
+                    drop(st);
+                    let fail = AuthFailMsg {
+                        error_code: ErrorCode::AccessDenied.as_u16(),
+                        reason: "Access denied".into(),
+                    };
+                    framed.send(fail.to_frame(stream_id)?).await?;
+                    continue;
+                }
+                let belongs_to_table = if proof_req.table_name == "*" {
+                    st.get_record(proof_req.record_id).is_ok()
+                } else {
+                    st.get_record(proof_req.record_id)
+                        .map(|rec| rec.table == proof_req.table_name)
+                        .unwrap_or(false)
+                };
+                if !belongs_to_table {
+                    drop(st);
+                    let fail = AuthFailMsg {
+                        error_code: ErrorCode::AccessDenied.as_u16(),
+                        reason: "Access denied".into(),
+                    };
+                    framed.send(fail.to_frame(stream_id)?).await?;
+                    continue;
+                }
                 match st.get_inclusion_proof(proof_req.record_id) {
                     Ok(proof) => {
                         let audit_path_bytes: Vec<[u8; 32]> = proof
