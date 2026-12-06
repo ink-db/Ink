@@ -23,3 +23,5 @@
 | [0019](./0019-merkle-tree-demo-database.md) | Merkle tree view and demonstration database | 2026-11-23 | Desktop / Examples |
 | [0020](./0020-merkle-view-pan-zoom-getting-started.md) | Merkle view pan/zoom, audit path tracing, and getting started guide | 2026-11-24 | Desktop / Documentation / Integrity |
 | [0021](./0021-docs-code-alignment.md) | Align Markdown documentation with codebase | 2026-11-29 | Documentation |
+| [0022](./0022-browser-merkle-readability-and-tabs.md) | Browser header layout, Merkle readability, and Access/Status views | 2026-12-06 | Desktop |
+| [0023](./0023-tcp-nodelay-and-ping-latency.md) | TCP_NODELAY, zero-allocation pong, and query flush batching | 2026-12-06 | Network |

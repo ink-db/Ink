@@ -57,6 +57,7 @@ impl Connection {
         let stream = TcpStream::connect(addr)
             .await
             .map_err(|e| ClientError::InvalidAddress(addr.to_string(), e.to_string()))?;
+        let _ = stream.set_nodelay(true);
 
         let mut framed = Framed::new(stream, FrameCodec::new());
 

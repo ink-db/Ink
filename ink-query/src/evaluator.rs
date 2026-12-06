@@ -652,7 +652,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut store = Store::init(dir.path()).unwrap();
 
-        // 1. Append
         let q1 = Parser::parse_str(r#"APPEND TO "sales" { "customer": "Alice", "amount": 1500 }"#)
             .unwrap();
         let res1 = execute(q1, &mut store).unwrap();
@@ -666,7 +665,6 @@ mod tests {
             .unwrap();
         execute(q3, &mut store).unwrap();
 
-        // 2. Read with WHERE amount > 1000
         let q_read =
             Parser::parse_str(r#"READ FROM "sales" WHERE amount > 1000 ORDER BY amount DESC"#)
                 .unwrap();
@@ -679,7 +677,6 @@ mod tests {
             panic!("Expected records");
         }
 
-        // 3. Count
         let q_count = Parser::parse_str(r#"COUNT FROM "sales" WHERE amount >= 1500"#).unwrap();
         let res_count = execute(q_count, &mut store).unwrap();
         if let QueryResult::Scalar(c) = res_count {
@@ -688,7 +685,6 @@ mod tests {
             panic!("Expected scalar");
         }
 
-        // 4. Sum
         let q_sum = Parser::parse_str(r#"SUM amount FROM "sales""#).unwrap();
         let res_sum = execute(q_sum, &mut store).unwrap();
         if let QueryResult::Scalar(s) = res_sum {
@@ -754,13 +750,11 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Anonymous query fails
         let res_anon =
             crate::query_authenticated(&mut store, r#"APPEND TO "sales" { "amount": 100 }"#, None);
         assert!(res_anon.is_err());
         assert!(res_anon.unwrap_err().contains("Access denied"));
 
-        // 2. Bob (reader) attempting to append fails
         let res_bob_write = crate::query_authenticated(
             &mut store,
             r#"APPEND TO "sales" { "amount": 100 }"#,
@@ -769,7 +763,6 @@ mod tests {
         assert!(res_bob_write.is_err());
         assert!(res_bob_write.unwrap_err().contains("Access denied"));
 
-        // 3. Alice (writer) appending succeeds
         let res_alice_write = crate::query_authenticated(
             &mut store,
             r#"APPEND TO "sales" { "amount": 100 }"#,
@@ -777,7 +770,6 @@ mod tests {
         );
         assert!(res_alice_write.is_ok());
 
-        // 4. Alice (writer) reading fails (separation of duties!)
         let res_alice_read = crate::query_authenticated(
             &mut store,
             r#"READ FROM "sales""#,
@@ -785,7 +777,6 @@ mod tests {
         );
         assert!(res_alice_read.is_err());
 
-        // 5. Bob (reader) reading succeeds!
         let res_bob_read = crate::query_authenticated(
             &mut store,
             r#"READ FROM "sales""#,
@@ -793,7 +784,6 @@ mod tests {
         );
         assert!(res_bob_read.is_ok());
 
-        // 6. Bob reading unauthorized table "invoices" fails
         let res_bob_invoices = crate::query_authenticated(
             &mut store,
             r#"READ FROM "invoices""#,

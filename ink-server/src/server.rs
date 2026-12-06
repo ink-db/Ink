@@ -6,9 +6,9 @@ use futures_util::{SinkExt, StreamExt};
 use ink_core::{auth::Role, record::compute_record_hash, segment::now_micros, Store};
 use ink_proto::{
     compute_auth_digest, AppendChallengeMsg, AppendCommitMsg, AppendInitMsg, AuthFailMsg,
-    AuthOkMsg, AuthRespMsg, ChallengeMsg, ErrorCode, FrameCodec, FrameType, HeartbeatPongMsg,
-    HelloReqMsg, ProofRespMsg, QueryCompleteMsg, QueryReqMsg, RowDataMsg, RowHeaderMsg,
-    TreeHeadRespMsg, CURRENT_VERSION,
+    AuthOkMsg, AuthRespMsg, ChallengeMsg, ErrorCode, FrameCodec, FrameType, HelloReqMsg,
+    ProofRespMsg, QueryCompleteMsg, QueryReqMsg, RowDataMsg, RowHeaderMsg, TreeHeadRespMsg,
+    CURRENT_VERSION,
 };
 use ink_query::query_authenticated;
 use rand_core::{OsRng, RngCore};
@@ -143,6 +143,7 @@ impl TcpDaemon {
                     continue;
                 }
             };
+            let _ = stream.set_nodelay(true);
 
             let permit = match unauth_sem.clone().try_acquire_owned() {
                 Ok(p) => p,
@@ -249,38 +250,43 @@ async fn handle_client(
 
         match frame.header.frame_type {
             FrameType::HeartbeatPing => {
-                let ping = ink_proto::HeartbeatPingMsg::from_payload(&frame.payload)?;
-                let pong = HeartbeatPongMsg {
-                    timestamp_us: ping.timestamp_us,
-                };
-                framed.send(pong.to_frame(stream_id)?).await?;
+                // Validate 8-byte timestamp payload and echo it back without reallocating
+                let _ = ink_proto::HeartbeatPingMsg::from_payload(&frame.payload)?;
+                let pong_frame = ink_proto::RawFrame::new(
+                    FrameType::HeartbeatPong,
+                    0,
+                    stream_id,
+                    frame.payload,
+                )?;
+                framed.send(pong_frame).await?;
             }
 
             FrameType::QueryReq => {
                 let query_msg = QueryReqMsg::from_payload(&frame.payload)?;
                 let start = Instant::now();
-                let mut st = store.lock().await;
-                match query_authenticated(&mut st, &query_msg.iql, Some(&client_pubkey)) {
+                let query_outcome = {
+                    let mut st = store.lock().await;
+                    query_authenticated(&mut st, &query_msg.iql, Some(&client_pubkey))
+                };
+                match query_outcome {
                     Ok(query_res) => {
                         let exec_us = start.elapsed().as_micros() as u64;
                         let (columns, rows) = query_result_to_rows(query_res);
                         let rows_len = rows.len() as u64;
 
-                        // Send column header
+                        // Batch header, rows, and completion into a single TCP flush
                         framed
-                            .send(RowHeaderMsg { columns }.to_frame(stream_id)?)
+                            .feed(RowHeaderMsg { columns }.to_frame(stream_id)?)
                             .await?;
 
-                        // Stream rows
                         for (idx, row) in rows.into_iter().enumerate() {
                             let row_msg = RowDataMsg {
                                 row_id: idx as u64,
                                 data_json: row.to_string(),
                             };
-                            framed.send(row_msg.to_frame(stream_id)?).await?;
+                            framed.feed(row_msg.to_frame(stream_id)?).await?;
                         }
 
-                        // Send query complete
                         let complete = QueryCompleteMsg {
                             rows_returned: rows_len,
                             execution_time_us: exec_us,
