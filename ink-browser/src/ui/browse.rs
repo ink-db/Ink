@@ -142,7 +142,6 @@ impl BrowseView {
 
         let can_write = backend.session_info().can_write(table);
 
-        // 1. Top Toolbar
         ui.horizontal(|ui| {
             ui.heading(RichText::new(format!("Table: {}", table)).strong());
             ui.add_space(15.0);
@@ -221,13 +220,11 @@ impl BrowseView {
 
         ui.separator();
 
-        // 2. Collapsible Filter Builder Bar
         if self.show_filter_bar {
             self.render_filter_bar(ui, backend, table);
             ui.separator();
         }
 
-        // 3. Error Banner
         if let Some(ref err) = self.error_message {
             ui.horizontal(|ui| {
                 egui::Frame::new()
@@ -241,16 +238,58 @@ impl BrowseView {
             ui.add_space(5.0);
         }
 
-        // 4. Data Grid
         self.render_grid(ui, backend, table, can_write);
 
         ui.separator();
 
-        // 5. Pagination Bar
         self.render_pagination_bar(ui, backend, table);
 
-        // 6. Modals
         self.render_modals(ui, backend, table);
+    }
+
+    /// Load a specific record by ID, switch to its table, and open the Record Details modal.
+    pub fn open_record_details(&mut self, backend: &dyn Backend, record_id: u64) -> Option<String> {
+        match backend.get_record(record_id) {
+            Ok(rec) => {
+                let table = rec.table.clone();
+                self.current_page = 0;
+                self.load_page(backend, &table);
+                self.detail_record = Some(rec);
+                self.history_chain = None;
+                Some(table)
+            }
+            Err(e) => {
+                self.error_message = Some(format!("Failed to open record #{record_id}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Load a specific record's history chain, switch to its table, and open the History modal.
+    pub fn open_record_history(&mut self, backend: &dyn Backend, record_id: u64) -> Option<String> {
+        match backend.get_record(record_id) {
+            Ok(rec) => {
+                let table = rec.table.clone();
+                let target_id = rec.correction_of.unwrap_or(rec.id);
+                self.current_page = 0;
+                self.load_page(backend, &table);
+                match backend.get_history(target_id) {
+                    Ok(chain) => {
+                        self.history_chain = Some((target_id, chain));
+                        self.detail_record = None;
+                    }
+                    Err(e) => {
+                        self.error_message =
+                            Some(format!("Failed to load history for #{target_id}: {e}"));
+                    }
+                }
+                Some(table)
+            }
+            Err(e) => {
+                self.error_message = Some(format!("Failed to load record #{record_id}: {e}"));
+                None
+            }
+        }
     }
 
     /// Load the current page of records from the backend.
@@ -640,7 +679,6 @@ impl BrowseView {
     }
 
     fn render_modals(&mut self, ctx_ui: &mut Ui, backend: &dyn Backend, table: &str) {
-        // 1. Record Details Modal
         if let Some(ref rec) = self.detail_record.clone() {
             let mut is_open = true;
             Window::new(format!("Record Details — #{}", rec.id))
@@ -727,7 +765,6 @@ impl BrowseView {
             }
         }
 
-        // 2. History Modal
         if let Some((target_id, ref chain)) = self.history_chain.clone() {
             let mut is_open = true;
             Window::new(format!("Version History — Record #{}", target_id))
@@ -783,7 +820,6 @@ impl BrowseView {
             }
         }
 
-        // 3. Append Record Modal
         if self.show_append_modal {
             let mut is_open = true;
             Window::new(format!("Append New Record to '{}'", table))
@@ -865,7 +901,6 @@ impl BrowseView {
             }
         }
 
-        // 4. Correct Record Modal
         if let Some(target) = self.correct_target.clone() {
             let mut is_open = true;
             Window::new(format!("Correct Record #{} in '{}'", target.id, table))

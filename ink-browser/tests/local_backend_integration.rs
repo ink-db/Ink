@@ -13,7 +13,6 @@ fn test_local_backend_role_enforcement_and_operations() {
     let admin_kp = Keypair::generate();
     let alice_kp = Keypair::generate();
 
-    // 1. Initialize store and grant Alice Writer & Reader on "sales"
     let (mut store, _) =
         Store::init_with_admin(dir.path(), Some(admin_kp.clone())).expect("Init failed");
 
@@ -41,7 +40,6 @@ fn test_local_backend_role_enforcement_and_operations() {
 
     drop(store);
 
-    // 2. Open LocalBackend as Alice
     let alice_backend = LocalBackend::open(dir.path(), alice_kp.clone())
         .expect("Alice must be able to open database");
 
@@ -50,7 +48,6 @@ fn test_local_backend_role_enforcement_and_operations() {
     assert!(alice_backend.session_info().can_write("sales"));
     assert!(!alice_backend.session_info().can_write("payroll"));
 
-    // 3. Alice appends to "sales" (authorized)
     let append_summary = alice_backend
         .append_record(
             "sales",
@@ -59,7 +56,6 @@ fn test_local_backend_role_enforcement_and_operations() {
         .expect("Alice append on sales must succeed");
     assert!(append_summary.id > 0);
 
-    // 4. Alice attempts append to "payroll" (unauthorized)
     let err_append = alice_backend
         .append_record(
             "payroll",
@@ -68,20 +64,17 @@ fn test_local_backend_role_enforcement_and_operations() {
         .expect_err("Alice append on payroll must be denied");
     assert!(matches!(err_append, BackendError::AccessDenied(_)));
 
-    // 5. Alice reads page from "sales"
     let page = alice_backend
         .read_page("sales", None, None, 50, 0)
         .expect("Read page on sales must succeed");
     assert_eq!(page.records.len(), 1);
     assert_eq!(page.records[0].parsed_data["customer"], "Acme");
 
-    // 6. Alice attempts to inspect _ink_access (unauthorized)
     let access_err = alice_backend
         .list_access()
         .expect_err("Alice cannot list access");
     assert!(matches!(access_err, BackendError::AccessDenied(_)));
 
-    // 7. Alice corrects record #append_summary.id (authorized)
     let corr_summary = alice_backend
         .correct_record(
             append_summary.id,
@@ -91,7 +84,6 @@ fn test_local_backend_role_enforcement_and_operations() {
         .expect("Alice correct on sales must succeed");
     assert!(corr_summary.id > append_summary.id);
 
-    // 8. History shows original and correction
     let history = alice_backend
         .get_history(append_summary.id)
         .expect("Get history must succeed");
@@ -100,7 +92,6 @@ fn test_local_backend_role_enforcement_and_operations() {
     assert!(history[1].is_correction);
     assert_eq!(history[1].correction_of, Some(append_summary.id));
 
-    // 9. Verification
     let verify = alice_backend
         .verify(Some("sales"))
         .expect("Verify must succeed");
@@ -109,7 +100,6 @@ fn test_local_backend_role_enforcement_and_operations() {
 
     drop(alice_backend);
 
-    // 10. Open as Admin and verify list_access
     let admin_backend = LocalBackend::open(dir.path(), admin_kp).expect("Admin open must succeed");
     assert!(admin_backend.session_info().can_view_access());
     let grants = admin_backend.list_access().expect("Admin must list access");

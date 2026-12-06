@@ -478,7 +478,6 @@ mod tests {
         let user_key = [2u8; 32];
         let mut acl = AclRegistry::new();
 
-        // 1. Grant user writer role on "sales" with expiration at t=5000
         let grant_action = AccessAction::Grant {
             subject_key: user_key,
             subject_label: "alice".to_string(),

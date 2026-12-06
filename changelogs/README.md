@@ -23,3 +23,10 @@
 | [0019](./0019-merkle-tree-demo-database.md) | Merkle tree view and demonstration database | 2026-11-23 | Desktop / Examples |
 | [0020](./0020-merkle-view-pan-zoom-getting-started.md) | Merkle view pan/zoom, audit path tracing, and getting started guide | 2026-11-24 | Desktop / Documentation / Integrity |
 | [0021](./0021-docs-code-alignment.md) | Align Markdown documentation with codebase | 2026-11-29 | Documentation |
+| [0022](./0022-browser-merkle-readability-and-tabs.md) | Browser header layout, Merkle readability, and Access/Status views | 2026-12-06 | Desktop |
+| [0023](./0023-tcp-nodelay-and-ping-latency.md) | TCP_NODELAY, zero-allocation pong, and query flush batching | 2026-12-06 | Network |
+| [0024](./0024-remove-numbered-comments.md) | Remove numbered inline comments | 2026-12-06 | Maintenance |
+| [0025](./0025-browser-remote-backend.md) | Ink Browser remote TCP backend | 2026-12-06 | Desktop / Network |
+| [0026](./0026-remote-backend-e2e-and-correction-metadata.md) | RemoteBackend E2E integration and correction metadata | 2026-12-06 | Desktop / Network / Testing |
+| [0027](./0027-ink-builder-release-workflow.md) | Ink Builder multi-platform release workflow | 2026-12-06 | Maintenance / CI |
+| [0028](./0028-storage-read-batching-and-query-fastpaths.md) | Segment handle reuse, single-buffer reads, and O(1) query fast paths | 2026-12-06 | Storage / Query |

@@ -9,6 +9,7 @@ pub mod settings;
 pub mod ui;
 
 pub use backend::local::LocalBackend;
+pub use backend::remote::RemoteBackend;
 pub use backend::Backend;
 pub use error::BackendError;
 pub use settings::Settings;

@@ -126,10 +126,8 @@ impl Default for ExecuteIqlView {
 impl ExecuteIqlView {
     /// Render the Execute IQL view.
     pub fn show(&mut self, ui: &mut Ui, backend: &dyn Backend) {
-        // 1. Prohibited keyword live check
         self.prohibited_warning = detect_prohibited_keywords(&self.query_text);
 
-        // 2. Query Editor Header
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Execute IQL Statement").strong());
             ui.add_space(15.0);
@@ -199,7 +197,6 @@ impl ExecuteIqlView {
 
         ui.add_space(6.0);
 
-        // 3. Educational Warning Banner for Prohibited Keywords
         if let Some(ref warn) = self.prohibited_warning {
             egui::Frame::new()
                 .fill(Color32::from_rgb(80, 50, 15))
@@ -227,7 +224,6 @@ impl ExecuteIqlView {
             ui.add_space(6.0);
         }
 
-        // 4. Multi-line Query Editor
         let response = ui.add(
             egui::TextEdit::multiline(&mut self.query_text)
                 .font(egui::TextStyle::Monospace)
@@ -252,7 +248,6 @@ impl ExecuteIqlView {
         ui.add_space(8.0);
         ui.separator();
 
-        // 5. Error Banner
         if let Some(ref err) = self.error_message {
             ui.add_space(4.0);
             egui::Frame::new()
@@ -269,7 +264,6 @@ impl ExecuteIqlView {
             ui.add_space(8.0);
         }
 
-        // 6. Query Results Panel
         self.render_result(ui);
     }
 

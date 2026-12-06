@@ -64,9 +64,21 @@ async fn test_tcp_handshake_auth_append_and_query() {
     assert_ne!(alice_conn.session_id(), [0u8; 16]);
     assert_ne!(alice_conn.database_id(), [0u8; 16]);
 
-    // Test 3: Ping
-    let latency = alice_conn.ping().await.expect("Ping should succeed");
-    assert!(latency.as_millis() < 1000);
+    // Test 3: Ping (warm up + measure median latency)
+    let _ = alice_conn.ping().await.expect("Warmup ping should succeed");
+    let mut latencies_us = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let lat = alice_conn.ping().await.expect("Ping should succeed");
+        latencies_us.push(lat.as_micros() as u64);
+    }
+    latencies_us.sort_unstable();
+    let median_us = latencies_us[latencies_us.len() / 2];
+    eprintln!(
+        "Loopback ping median latency: {} us ({:.3} ms)",
+        median_us,
+        median_us as f64 / 1000.0
+    );
+    assert!(median_us < 1_000_000);
 
     // Test 4: Two-Step remote signed append to authorized table
     let append_res = alice_conn

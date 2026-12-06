@@ -1,0 +1,200 @@
+name: ink-builder
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish GitHub Release (requires tag or manual tag name)"
+        required: false
+        default: "false"
+        type: boolean
+      release_tag:
+        description: "Release tag name (used only if create_release is true on manual dispatch)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-ink-core:
+    name: ink-core (${{ matrix.os_name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_name: linux
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - os_name: macos
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - os_name: windows
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+            archive: zip
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build core workspace (excluding ink-browser)
+        run: cargo build --locked --release --workspace --exclude ink-browser --target ${{ matrix.target }}
+
+      - name: Package ink-core (${{ matrix.os_name }})
+        shell: bash
+        run: |
+          PKG_NAME="ink-core-${{ matrix.os_name }}-${{ matrix.target }}"
+          mkdir -p "dist/${PKG_NAME}"
+          cp "target/${{ matrix.target }}/release/ink${{ matrix.ext }}" "dist/${PKG_NAME}/"
+          cp README.md LICENSE "dist/${PKG_NAME}/"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd dist && 7z a -tzip "${PKG_NAME}.zip" "${PKG_NAME}/*")
+          else
+            tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          fi
+
+      - name: Upload ink-core artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ink-core-${{ matrix.os_name }}-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  build-ink-browser:
+    name: ink-browser (${{ matrix.os_name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_name: linux
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            archive: tar.gz
+          - os_name: macos
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+            archive: tar.gz
+          - os_name: windows
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+            archive: zip
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        if: matrix.os_name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            libasound2-dev \
+            libclang-dev \
+            libgl1-mesa-dev \
+            libgtk-3-dev \
+            libssl-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxrandr-dev
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build ink-browser
+        run: cargo build --locked --release --package ink-browser --target ${{ matrix.target }}
+
+      - name: Package ink-browser (${{ matrix.os_name }})
+        shell: bash
+        run: |
+          PKG_NAME="ink-browser-${{ matrix.os_name }}-${{ matrix.target }}"
+          mkdir -p "dist/${PKG_NAME}"
+          cp "target/${{ matrix.target }}/release/ink-browser${{ matrix.ext }}" "dist/${PKG_NAME}/"
+          cp README.md LICENSE "dist/${PKG_NAME}/"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd dist && 7z a -tzip "${PKG_NAME}.zip" "${PKG_NAME}/*")
+          else
+            tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          fi
+
+      - name: Upload ink-browser artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ink-browser-${{ matrix.os_name }}-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  release:
+    name: Publish Release
+    needs:
+      - build-ink-core
+      - build-ink-browser
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release && inputs.release_tag != '')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: Ink ${{ steps.tag.outputs.name }}
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt

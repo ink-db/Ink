@@ -2110,6 +2110,7 @@ dependencies = [
  "ink-core",
  "ink-proto",
  "ink-query",
+ "ink-server",
  "rfd",
  "serde",
  "serde_json",
