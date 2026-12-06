@@ -315,14 +315,20 @@ pub fn execute(stmt: Statement, store: &mut Store) -> Result<QueryResult, String
         }
 
         Statement::Count { table, filter } => {
-            let records = store
-                .get_records_in_table(&table, None)
-                .map_err(|e| format!("{e}"))?;
+            let count = if filter.is_none() {
+                store
+                    .table_record_count(&table)
+                    .map_err(|e| format!("{e}"))?
+            } else {
+                let records = store
+                    .get_records_in_table(&table, None)
+                    .map_err(|e| format!("{e}"))?;
 
-            let count = records
-                .into_iter()
-                .filter(|r| evaluate_filter(r, filter.as_ref()))
-                .count();
+                records
+                    .into_iter()
+                    .filter(|r| evaluate_filter(r, filter.as_ref()))
+                    .count()
+            };
 
             Ok(QueryResult::Scalar(count as f64))
         }
@@ -371,8 +377,13 @@ pub fn execute(stmt: Statement, store: &mut Store) -> Result<QueryResult, String
             offset,
             group_by,
         } => {
+            let scan_limit = if filter.is_none() && order_by.is_none() && group_by.is_none() {
+                limit.map(|n| offset.unwrap_or(0).saturating_add(n))
+            } else {
+                None
+            };
             let records = store
-                .get_records_in_table(&table, None)
+                .get_records_in_table(&table, scan_limit)
                 .map_err(|e| format!("{e}"))?;
 
             let mut filtered: Vec<Record> = records

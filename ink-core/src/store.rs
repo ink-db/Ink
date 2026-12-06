@@ -794,6 +794,17 @@ impl Store {
         read_record_at(&path, loc.byte_offset)
     }
 
+    /// Return the number of committed records in `table` in O(1) time.
+    ///
+    /// Returns [`InkError::TableNotFound`] if the table has no records.
+    pub fn table_record_count(&self, table: &str) -> Result<usize> {
+        let ids = self.index.ids_for_table(table);
+        if ids.is_empty() {
+            return Err(InkError::TableNotFound(table.to_string()));
+        }
+        Ok(ids.len())
+    }
+
     /// Return all records in `table`, in insertion order (oldest first).
     ///
     /// Pass `limit = Some(n)` to cap the number of returned records.
@@ -805,14 +816,36 @@ impl Store {
             return Err(InkError::TableNotFound(table.to_string()));
         }
 
-        let iter: Box<dyn Iterator<Item = &u64>> = match limit {
-            Some(n) => Box::new(ids.iter().take(n)),
-            None => Box::new(ids.iter()),
+        let target_ids = match limit {
+            Some(n) => &ids[..n.min(ids.len())],
+            None => ids,
         };
 
-        let mut records = Vec::new();
-        for &id in iter {
-            records.push(self.get_record(id)?);
+        let mut records = Vec::with_capacity(target_ids.len());
+        let mut open_seg: Option<(u32, std::fs::File, PathBuf)> = None;
+
+        for &id in target_ids {
+            let loc = self.index.get(id).ok_or(InkError::NotFound(id))?;
+            let need_open = open_seg
+                .as_ref()
+                .map(|(seq, _, _)| *seq != loc.segment_seq)
+                .unwrap_or(true);
+            if need_open {
+                let seg_path = self.segment_path(&loc.table, loc.segment_seq, false);
+                let path = if seg_path.exists() {
+                    seg_path
+                } else {
+                    self.segment_path(&loc.table, loc.segment_seq, true)
+                };
+                let file = std::fs::File::open(&path)?;
+                open_seg = Some((loc.segment_seq, file, path));
+            }
+            let (_, ref mut file, ref path) = open_seg.as_mut().ok_or(InkError::NotFound(id))?;
+            records.push(crate::segment::read_record_from_file(
+                file,
+                path,
+                loc.byte_offset,
+            )?);
         }
         Ok(records)
     }
@@ -1679,8 +1712,20 @@ mod tests {
             .unwrap();
         assert!(!store.is_authorized(&alice_pub, Role::Writer, "sales"));
 
-        // Reopen and ensure revocation persisted
         let store2 = Store::open(dir.path()).unwrap();
         assert!(!store2.is_authorized(&alice_pub, Role::Writer, "sales"));
+    }
+
+    #[test]
+    fn table_record_count_matches_and_errors_when_missing() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::init(dir.path()).unwrap();
+        assert!(matches!(
+            store.table_record_count("orders"),
+            Err(InkError::TableNotFound(_))
+        ));
+        store.append("orders", br#"{"n":1}"#).unwrap();
+        store.append("orders", br#"{"n":2}"#).unwrap();
+        assert_eq!(store.table_record_count("orders").unwrap(), 2);
     }
 }

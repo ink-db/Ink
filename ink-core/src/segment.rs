@@ -421,15 +421,22 @@ pub fn scan_segment(path: &Path) -> Result<ScanResult> {
 ///
 /// Used by [`store::Store::get_record`] for index-based lookups.
 pub fn read_record_at(path: &Path, byte_offset: u64) -> Result<Record> {
+    let mut file = File::open(path)?;
+    read_record_from_file(&mut file, path, byte_offset)
+}
+
+/// Read a single record from an already-open segment file at `byte_offset`.
+pub(crate) fn read_record_from_file(
+    file: &mut File,
+    path: &Path,
+    byte_offset: u64,
+) -> Result<Record> {
     use std::io::Seek;
 
-    let mut file = File::open(path)?;
     file.seek(io::SeekFrom::Start(byte_offset))?;
-    let mut reader = BufReader::new(file);
 
-    // Read frame length
     let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf).map_err(|e| {
+    file.read_exact(&mut len_buf).map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             InkError::CorruptRecord {
                 offset: byte_offset,
@@ -450,15 +457,19 @@ pub fn read_record_at(path: &Path, byte_offset: u64) -> Result<Record> {
         });
     }
 
-    let mut rest = vec![0u8; frame_len - 4];
-    reader.read_exact(&mut rest)?;
+    let mut frame = vec![0u8; frame_len];
+    frame[..4].copy_from_slice(&len_buf);
+    file.read_exact(&mut frame[4..])?;
 
-    let mut frame = Vec::with_capacity(frame_len);
-    frame.extend_from_slice(&len_buf);
-    frame.extend_from_slice(&rest);
-
-    // Verify CRC
-    let stored_crc = u32::from_le_bytes(frame[frame_len - 4..].try_into().unwrap());
+    let crc_bytes: [u8; 4] =
+        frame[frame_len - 4..frame_len]
+            .try_into()
+            .map_err(|_| InkError::CorruptRecord {
+                offset: byte_offset,
+                path: path.to_string_lossy().to_string(),
+                reason: "missing frame CRC trailer".to_string(),
+            })?;
+    let stored_crc = u32::from_le_bytes(crc_bytes);
     let computed_crc = crc32fast::hash(&frame[..frame_len - 4]);
     if stored_crc != computed_crc {
         return Err(InkError::CrcMismatch {
