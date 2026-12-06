@@ -24,7 +24,7 @@ anyhow     = "1"
 # Hashing
 blake3     = "1"
 # Digital Signatures & Cryptography
-ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
 rand_core  = { version = "0.6", features = ["std"] }
 argon2     = "0.5"
 chacha20poly1305 = "0.10"

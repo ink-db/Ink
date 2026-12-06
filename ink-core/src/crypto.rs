@@ -5,7 +5,7 @@
 //! the signature (64 bytes) is stored in `signature`.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -54,8 +54,10 @@ impl std::fmt::Debug for Keypair {
 impl Keypair {
     /// Generate a fresh, cryptographically secure Ed25519 keypair using OS entropy.
     pub fn generate() -> Self {
-        let mut rng = OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let signing_key = SigningKey::from_bytes(&seed);
+        seed.zeroize();
         let verifying_key = signing_key.verifying_key();
         Self {
             signing_key,
