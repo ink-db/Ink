@@ -22,7 +22,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::Framed;
 
@@ -178,6 +178,8 @@ const MAX_GLOBAL_LEASES: usize = 4096;
 const MAX_SESSION_LEASES: usize = 16;
 const MAX_RATE_LIMITER_IPS: usize = 65_536;
 const RATE_LIMITER_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+const DEFAULT_MAX_QUERY_ROWS: usize = 10_000;
+const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn prune_expired_leases(leases: &mut HashMap<[u8; 16], AppendLease>, now: Instant) {
     leases.retain(|_, lease| now <= lease.expires_at);
@@ -224,7 +226,7 @@ impl Drop for IpConnGuard {
 
 /// Ink TCP server daemon instance.
 pub struct TcpDaemon {
-    store: Arc<Mutex<Store>>,
+    store: Arc<RwLock<Store>>,
     leases: Arc<Mutex<HashMap<[u8; 16], AppendLease>>>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
     ip_conns: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
@@ -233,6 +235,8 @@ pub struct TcpDaemon {
     max_auth_conns: usize,
     max_conns_per_ip: usize,
     idle_timeout: Duration,
+    max_query_rows: usize,
+    query_timeout: Duration,
     tls: Option<(TlsAcceptor, [u8; 32])>,
 }
 
@@ -240,7 +244,7 @@ impl TcpDaemon {
     /// Construct a new TCP daemon bound to `bind_addr`.
     pub fn new(store: Store, bind_addr: String, max_unauth_conns: usize) -> Self {
         Self {
-            store: Arc::new(Mutex::new(store)),
+            store: Arc::new(RwLock::new(store)),
             leases: Arc::new(Mutex::new(HashMap::new())),
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
             ip_conns: Arc::new(Mutex::new(HashMap::new())),
@@ -249,8 +253,17 @@ impl TcpDaemon {
             max_auth_conns: DEFAULT_MAX_AUTH_CONNS,
             max_conns_per_ip: DEFAULT_MAX_CONNS_PER_IP,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            max_query_rows: DEFAULT_MAX_QUERY_ROWS,
+            query_timeout: DEFAULT_QUERY_TIMEOUT,
             tls: None,
         }
+    }
+
+    /// Configure maximum rows returned and execution timeout per remote query.
+    pub fn with_query_limits(mut self, max_query_rows: usize, query_timeout: Duration) -> Self {
+        self.max_query_rows = max_query_rows;
+        self.query_timeout = query_timeout;
+        self
     }
 
     /// Configure authenticated connection, per-IP connection, and idle timeout limits.
@@ -371,6 +384,8 @@ impl TcpDaemon {
             let rate_limiter_clone = self.rate_limiter.clone();
             let auth_sem_clone = auth_sem.clone();
             let idle_timeout = self.idle_timeout;
+            let max_query_rows = self.max_query_rows;
+            let query_timeout = self.query_timeout;
             let tls_clone = self.tls.clone();
 
             tokio::spawn(async move {
@@ -384,6 +399,8 @@ impl TcpDaemon {
                     permit,
                     auth_sem_clone,
                     idle_timeout,
+                    max_query_rows,
+                    query_timeout,
                     tls_clone,
                 )
                 .await
@@ -412,12 +429,14 @@ impl TcpDaemon {
 async fn handle_client(
     stream: TcpStream,
     peer_addr: SocketAddr,
-    store: Arc<Mutex<Store>>,
+    store: Arc<RwLock<Store>>,
     leases: Arc<Mutex<HashMap<[u8; 16], AppendLease>>>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
     unauth_permit: tokio::sync::OwnedSemaphorePermit,
     auth_sem: Arc<Semaphore>,
     idle_timeout: Duration,
+    max_query_rows: usize,
+    query_timeout: Duration,
     tls: Option<(TlsAcceptor, [u8; 32])>,
 ) -> Result<()> {
     // Check IP rate limits
@@ -529,14 +548,38 @@ async fn handle_client(
             FrameType::QueryReq => {
                 let query_msg = QueryReqMsg::from_payload(&frame.payload)?;
                 let start = Instant::now();
-                let query_outcome = {
-                    let mut st = store.lock().await;
-                    query_authenticated(&mut st, &query_msg.iql, Some(&client_pubkey), true)
+                let store_for_query = store.clone();
+                let iql = query_msg.iql;
+                let query_outcome = tokio::time::timeout(
+                    query_timeout,
+                    tokio::task::spawn_blocking(move || {
+                        let mut st = store_for_query.blocking_write();
+                        query_authenticated(&mut st, &iql, Some(&client_pubkey), true)
+                    }),
+                )
+                .await;
+
+                let query_outcome = match query_outcome {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(join_err)) => Err(format!("Query worker failed: {}", join_err)),
+                    Err(_) => Err("Query execution timed out".to_string()),
                 };
+
                 match query_outcome {
                     Ok(query_res) => {
                         let exec_us = start.elapsed().as_micros() as u64;
                         let (columns, rows) = query_result_to_rows(query_res);
+                        if rows.len() > max_query_rows {
+                            let fail = AuthFailMsg {
+                                error_code: ErrorCode::QueryExecFailed.as_u16(),
+                                reason: format!(
+                                    "Query result exceeds maximum row limit ({})",
+                                    max_query_rows
+                                ),
+                            };
+                            framed.send(fail.to_frame(stream_id)?).await?;
+                            continue;
+                        }
                         let rows_len = rows.len() as u64;
 
                         // Batch header, rows, and completion into a single TCP flush
@@ -577,7 +620,7 @@ async fn handle_client(
             FrameType::AppendInit => {
                 let init = AppendInitMsg::from_payload(&frame.payload)?;
 
-                let st = store.lock().await;
+                let st = store.read().await;
                 let now = now_micros();
 
                 // Enforce writer permissions on table
@@ -693,7 +736,7 @@ async fn handle_client(
                     }
                 };
 
-                let mut st = store.lock().await;
+                let mut st = store.write().await;
                 match st.append_signed_with_signature(
                     &lease.table_name,
                     &lease.data,
@@ -735,7 +778,7 @@ async fn handle_client(
 
             FrameType::TreeHeadReq => {
                 let tree_req = ink_proto::TreeHeadReqMsg::from_payload(&frame.payload)?;
-                let st = store.lock().await;
+                let st = store.read().await;
                 if !st.is_authorized(&client_pubkey, Role::Reader, &tree_req.table_name) {
                     drop(st);
                     let fail = AuthFailMsg {
@@ -756,7 +799,7 @@ async fn handle_client(
 
             FrameType::ProofReq => {
                 let proof_req = ink_proto::ProofReqMsg::from_payload(&frame.payload)?;
-                let st = store.lock().await;
+                let st = store.read().await;
                 if !st.is_authorized(&client_pubkey, Role::Reader, &proof_req.table_name) {
                     drop(st);
                     let fail = AuthFailMsg {
@@ -822,7 +865,7 @@ async fn handle_client(
 async fn perform_handshake(
     framed: &mut Framed<ServerStream, FrameCodec>,
     peer_addr: SocketAddr,
-    store: Arc<Mutex<Store>>,
+    store: Arc<RwLock<Store>>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
     server_cert_hash: [u8; 32],
 ) -> Result<[u8; 32]> {
@@ -846,7 +889,7 @@ async fn perform_handshake(
     OsRng.fill_bytes(&mut session_id);
 
     let (database_id_bytes, is_registered, roles) = {
-        let st = store.lock().await;
+        let st = store.read().await;
         let db_id_str = st.database_id();
         let db_uuid = uuid::Uuid::parse_str(db_id_str).unwrap_or_else(|_| uuid::Uuid::nil());
         let db_bytes = *db_uuid.as_bytes();

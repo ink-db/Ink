@@ -290,3 +290,38 @@ async fn test_tree_head_and_proof_acl_enforcement() {
         "ProofReq must reject _ink_access record when requesting sales"
     );
 }
+
+#[tokio::test]
+async fn test_query_row_limit_enforced() {
+    let dir = tempdir().unwrap();
+    let admin_kp = Keypair::generate();
+    let (mut store, _) = Store::init_with_admin(dir.path(), Some(admin_kp.clone())).unwrap();
+    store
+        .grant(
+            &admin_kp,
+            admin_kp.public_key(),
+            "admin",
+            Role::Reader,
+            vec!["sales".to_string()],
+            None,
+        )
+        .unwrap();
+    for i in 0..5 {
+        store
+            .append_signed("sales", format!("{{\"i\": {}}}", i).as_bytes(), Some(&admin_kp))
+            .unwrap();
+    }
+
+    let daemon = TcpDaemon::new(store, "127.0.0.1:0".to_string(), 50)
+        .with_query_limits(2, std::time::Duration::from_secs(5));
+    let (addr, _task) = daemon.start_configured().await.unwrap();
+
+    let mut conn = Connection::connect(&addr.to_string(), &admin_kp, None)
+        .await
+        .unwrap();
+    let err = conn.query("READ FROM \"sales\"").await.unwrap_err();
+    assert!(matches!(err, ClientError::QueryFailed(_)));
+
+    let ok = conn.query("READ FROM \"sales\" LIMIT 2").await.unwrap();
+    assert_eq!(ok.rows_returned, 2);
+}
