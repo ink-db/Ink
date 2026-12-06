@@ -171,13 +171,40 @@ impl IpTracker {
     }
 }
 
+const DEFAULT_MAX_AUTH_CONNS: usize = 1024;
+const DEFAULT_MAX_CONNS_PER_IP: usize = 32;
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct IpConnGuard {
+    ip: std::net::IpAddr,
+    counts: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
+}
+
+impl Drop for IpConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.counts.try_lock() {
+            if let Some(cnt) = map.get_mut(&self.ip) {
+                if *cnt <= 1 {
+                    map.remove(&self.ip);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
+
 /// Ink TCP server daemon instance.
 pub struct TcpDaemon {
     store: Arc<Mutex<Store>>,
     leases: Arc<Mutex<HashMap<[u8; 16], AppendLease>>>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
+    ip_conns: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
     bind_addr: String,
     max_unauth_conns: usize,
+    max_auth_conns: usize,
+    max_conns_per_ip: usize,
+    idle_timeout: Duration,
     tls: Option<(TlsAcceptor, [u8; 32])>,
 }
 
@@ -188,10 +215,27 @@ impl TcpDaemon {
             store: Arc::new(Mutex::new(store)),
             leases: Arc::new(Mutex::new(HashMap::new())),
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+            ip_conns: Arc::new(Mutex::new(HashMap::new())),
             bind_addr,
             max_unauth_conns,
+            max_auth_conns: DEFAULT_MAX_AUTH_CONNS,
+            max_conns_per_ip: DEFAULT_MAX_CONNS_PER_IP,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
             tls: None,
         }
+    }
+
+    /// Configure authenticated connection, per-IP connection, and idle timeout limits.
+    pub fn with_limits(
+        mut self,
+        max_auth_conns: usize,
+        max_conns_per_ip: usize,
+        idle_timeout: Duration,
+    ) -> Self {
+        self.max_auth_conns = max_auth_conns;
+        self.max_conns_per_ip = max_conns_per_ip;
+        self.idle_timeout = idle_timeout;
+        self
     }
 
     /// Enable TLS encryption on this daemon using the given acceptor and leaf certificate hash.
@@ -216,28 +260,30 @@ impl TcpDaemon {
         max_unauth_conns: usize,
         tls: Option<(TlsAcceptor, [u8; 32])>,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)> {
-        let listener = TcpListener::bind(bind_addr)
+        let mut daemon = Self::new(store, bind_addr.to_string(), max_unauth_conns);
+        if let Some((acceptor, cert_hash)) = tls {
+            daemon = daemon.with_tls(acceptor, cert_hash);
+        }
+        daemon.start_configured().await
+    }
+
+    /// Bind this configured daemon and spawn its accept loop in a background task.
+    pub async fn start_configured(
+        self,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)> {
+        let listener = TcpListener::bind(&self.bind_addr)
             .await
-            .with_context(|| format!("Failed to bind TCP listener to {}", bind_addr))?;
+            .with_context(|| format!("Failed to bind TCP listener to {}", self.bind_addr))?;
         let local_addr = listener.local_addr()?;
-
-        let daemon = Arc::new(Self {
-            store: Arc::new(Mutex::new(store)),
-            leases: Arc::new(Mutex::new(HashMap::new())),
-            rate_limiter: Arc::new(Mutex::new(HashMap::new())),
-            bind_addr: bind_addr.to_string(),
-            max_unauth_conns,
-            tls,
-        });
-
+        let daemon = Arc::new(self);
         let handle = tokio::spawn(async move { daemon.run_with_listener(listener).await });
-
         Ok((local_addr, handle))
     }
 
     /// Run the server accept loop using a pre-bound listener.
     pub async fn run_with_listener(&self, listener: TcpListener) -> Result<()> {
         let unauth_sem = Arc::new(Semaphore::new(self.max_unauth_conns));
+        let auth_sem = Arc::new(Semaphore::new(self.max_auth_conns));
 
         loop {
             let (stream, peer_addr) = match listener.accept().await {
@@ -249,6 +295,20 @@ impl TcpDaemon {
             };
             let _ = stream.set_nodelay(true);
 
+            let ip_guard = {
+                let mut counts = self.ip_conns.lock().await;
+                let entry = counts.entry(peer_addr.ip()).or_insert(0);
+                if *entry >= self.max_conns_per_ip {
+                    drop(stream);
+                    continue;
+                }
+                *entry += 1;
+                IpConnGuard {
+                    ip: peer_addr.ip(),
+                    counts: self.ip_conns.clone(),
+                }
+            };
+
             let permit = match unauth_sem.clone().try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
@@ -256,6 +316,7 @@ impl TcpDaemon {
                         "Max concurrent unauthenticated connections reached; dropping {}",
                         peer_addr
                     );
+                    drop(ip_guard);
                     drop(stream);
                     continue;
                 }
@@ -264,16 +325,21 @@ impl TcpDaemon {
             let store_clone = self.store.clone();
             let leases_clone = self.leases.clone();
             let rate_limiter_clone = self.rate_limiter.clone();
+            let auth_sem_clone = auth_sem.clone();
+            let idle_timeout = self.idle_timeout;
             let tls_clone = self.tls.clone();
 
             tokio::spawn(async move {
-                let _permit = permit;
+                let _ip_guard = ip_guard;
                 if let Err(e) = handle_client(
                     stream,
                     peer_addr,
                     store_clone,
                     leases_clone,
                     rate_limiter_clone,
+                    permit,
+                    auth_sem_clone,
+                    idle_timeout,
                     tls_clone,
                 )
                 .await
@@ -305,6 +371,9 @@ async fn handle_client(
     store: Arc<Mutex<Store>>,
     leases: Arc<Mutex<HashMap<[u8; 16], AppendLease>>>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
+    unauth_permit: tokio::sync::OwnedSemaphorePermit,
+    auth_sem: Arc<Semaphore>,
+    idle_timeout: Duration,
     tls: Option<(TlsAcceptor, [u8; 32])>,
 ) -> Result<()> {
     // Check IP rate limits
@@ -372,10 +441,26 @@ async fn handle_client(
     };
 
     framed.codec_mut().max_payload_size = ink_proto::MAX_PAYLOAD_SIZE;
+    drop(unauth_permit);
 
-    // Client authenticated! Process request stream.
-    while let Some(frame_res) = framed.next().await {
-        let frame = frame_res?;
+    let _auth_permit = match auth_sem.try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            let fail = AuthFailMsg {
+                error_code: ErrorCode::RateLimited.as_u16(),
+                reason: "Max concurrent authenticated connections reached".into(),
+            };
+            let _ = framed.send(fail.to_frame(0)?).await;
+            return Ok(());
+        }
+    };
+
+    loop {
+        let frame = match tokio::time::timeout(idle_timeout, framed.next()).await {
+            Ok(Some(frame_res)) => frame_res?,
+            Ok(None) => break,
+            Err(_) => break,
+        };
         let stream_id = frame.header.stream_id;
 
         match frame.header.frame_type {

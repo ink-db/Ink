@@ -214,3 +214,34 @@ async fn test_tls_handshake_cert_hash_binding_and_query() {
         .expect("TLS query should succeed");
     assert_eq!(qr.rows_returned, 1);
 }
+
+#[tokio::test]
+async fn test_idle_timeout_and_per_ip_connection_limit() {
+    let dir = tempdir().unwrap();
+    let admin_kp = Keypair::generate();
+    let (store, _) = Store::init_with_admin(dir.path(), Some(admin_kp.clone())).unwrap();
+
+    let daemon = TcpDaemon::new(store, "127.0.0.1:0".to_string(), 1).with_limits(
+        10,
+        2,
+        std::time::Duration::from_millis(200),
+    );
+    let (addr, _task) = daemon.start_configured().await.unwrap();
+    let addr_str = addr.to_string();
+
+    let mut conn1 = Connection::connect(&addr_str, &admin_kp, None)
+        .await
+        .expect("conn1 should succeed (unauth_sem=1 must be released after auth)");
+    let mut conn2 = Connection::connect(&addr_str, &admin_kp, None)
+        .await
+        .expect("conn2 should succeed because unauth_sem permit was dropped");
+
+    // Third concurrent connection from 127.0.0.1 exceeds max_conns_per_ip=2
+    let conn3 = Connection::connect(&addr_str, &admin_kp, None).await;
+    assert!(conn3.is_err(), "3rd concurrent connection from same IP must be dropped");
+
+    // Wait past idle_timeout (200ms) so server closes idle connections
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert!(conn1.ping().await.is_err());
+    assert!(conn2.ping().await.is_err());
+}
