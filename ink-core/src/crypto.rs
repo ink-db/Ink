@@ -7,7 +7,9 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::OsRng;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{InkError, Result};
 
@@ -23,6 +25,22 @@ pub struct Keypair {
     signing_key: SigningKey,
     verifying_key: VerifyingKey,
 }
+
+impl Zeroize for Keypair {
+    fn zeroize(&mut self) {
+        let mut zero_bytes = [0u8; 32];
+        self.signing_key = SigningKey::from_bytes(&zero_bytes);
+        zero_bytes.zeroize();
+    }
+}
+
+impl Drop for Keypair {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Keypair {}
 
 impl std::fmt::Debug for Keypair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -57,46 +75,75 @@ impl Keypair {
 
     /// Load a keypair from a file containing 32 raw bytes or a 64-character hex string.
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let content = fs::read(path)?;
-        // If 32 bytes binary
+        let mut content = fs::read(path)?;
         if content.len() == 32 {
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&content);
-            return Ok(Self::from_bytes(&arr));
+            content.zeroize();
+            let kp = Self::from_bytes(&arr);
+            arr.zeroize();
+            return Ok(kp);
         }
 
-        // Try parsing as hex string
-        let s = std::str::from_utf8(&content)
-            .map_err(|e| InkError::CorruptRecord {
+        let decoded_res = {
+            let s = std::str::from_utf8(&content)
+                .map_err(|e| InkError::CorruptRecord {
+                    offset: 0,
+                    path: path.to_string_lossy().to_string(),
+                    reason: format!("invalid UTF-8 in key file: {e}"),
+                })?
+                .trim();
+
+            hex::decode(s).map_err(|e| InkError::CorruptRecord {
                 offset: 0,
                 path: path.to_string_lossy().to_string(),
-                reason: format!("invalid UTF-8 in key file: {e}"),
-            })?
-            .trim();
+                reason: format!("invalid hex in key file: {e}"),
+            })
+        };
+        content.zeroize();
 
-        let decoded = hex::decode(s).map_err(|e| InkError::CorruptRecord {
-            offset: 0,
-            path: path.to_string_lossy().to_string(),
-            reason: format!("invalid hex in key file: {e}"),
-        })?;
-
+        let mut decoded = decoded_res?;
         if decoded.len() == 32 {
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&decoded);
-            Ok(Self::from_bytes(&arr))
+            decoded.zeroize();
+            let kp = Self::from_bytes(&arr);
+            arr.zeroize();
+            Ok(kp)
         } else {
+            let got = decoded.len();
+            decoded.zeroize();
             Err(InkError::CorruptRecord {
                 offset: 0,
                 path: path.to_string_lossy().to_string(),
-                reason: format!("key file must be 32 bytes (got {})", decoded.len()),
+                reason: format!("key file must be 32 bytes (got {got})"),
             })
         }
     }
 
-    /// Save the private key as a hex string to a file.
+    /// Save the private key as a hex string to a file with restricted permissions (0600 on Unix).
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        let hex_str = hex::encode(self.signing_key.to_bytes());
-        fs::write(path, hex_str.as_bytes())?;
+        let mut hex_str = hex::encode(self.signing_key.to_bytes());
+        #[cfg(unix)]
+        let write_res = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .and_then(|mut f| f.write_all(hex_str.as_bytes()))
+        };
+        #[cfg(not(unix))]
+        let write_res = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .and_then(|mut f| f.write_all(hex_str.as_bytes()));
+        hex_str.zeroize();
+        write_res?;
         Ok(())
     }
 
@@ -212,5 +259,20 @@ mod tests {
         let mut bad_sig = [0u8; 64];
         bad_sig[0] = 1;
         assert!(verify_signature(&ANONYMOUS_AUTHOR, &hash, &bad_sig).is_err());
+    }
+
+    #[test]
+    fn keypair_save_load_roundtrip_and_zeroize() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.key");
+        let mut kp = Keypair::generate();
+        let pubkey = kp.public_key();
+        kp.save_to_file(&path).unwrap();
+
+        let loaded = Keypair::load_from_file(&path).unwrap();
+        assert_eq!(loaded.public_key(), pubkey);
+
+        kp.zeroize();
+        assert_eq!(kp.secret_bytes(), [0u8; 32]);
     }
 }
