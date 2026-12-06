@@ -657,10 +657,6 @@ fn compare_records_by_field(a: &Record, b: &Record, field: &str) -> Ordering {
 }
 
 fn pattern_matches(text: &str, pattern: &str) -> bool {
-    let regex_pattern = pattern.replace('%', ".*").replace('_', ".");
-    if let Ok(re) = regex_syntax::Parser::new().parse(&regex_pattern) {
-        let _ = re;
-    }
     // Simple substring or prefix/suffix check for %
     if pattern.starts_with('%') && pattern.ends_with('%') && pattern.len() > 1 {
         let needle = &pattern[1..pattern.len() - 1];

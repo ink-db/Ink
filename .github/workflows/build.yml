@@ -70,3 +70,15 @@ jobs:
 
       - name: Build Windows desktop app
         run: cargo build --locked --package ink-browser
+
+  security-audit:
+    name: Cargo Audit
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Run cargo-audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
