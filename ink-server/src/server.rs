@@ -174,6 +174,34 @@ impl IpTracker {
 const DEFAULT_MAX_AUTH_CONNS: usize = 1024;
 const DEFAULT_MAX_CONNS_PER_IP: usize = 32;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_GLOBAL_LEASES: usize = 4096;
+const MAX_SESSION_LEASES: usize = 16;
+const MAX_RATE_LIMITER_IPS: usize = 65_536;
+const RATE_LIMITER_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+
+fn prune_expired_leases(leases: &mut HashMap<[u8; 16], AppendLease>, now: Instant) {
+    leases.retain(|_, lease| now <= lease.expires_at);
+}
+
+fn prune_rate_limiter(
+    limiter: &mut HashMap<std::net::IpAddr, IpTracker>,
+    now: Instant,
+    max_entries: usize,
+) {
+    limiter.retain(|_, tracker| {
+        let blocked = tracker.blocked_until.is_some_and(|until| now < until);
+        blocked || now.duration_since(tracker.last_attempt) < RATE_LIMITER_IDLE_TTL
+    });
+    if limiter.len() >= max_entries {
+        if let Some(oldest_ip) = limiter
+            .iter()
+            .min_by_key(|(_, t)| t.last_attempt)
+            .map(|(ip, _)| *ip)
+        {
+            limiter.remove(&oldest_ip);
+        }
+    }
+}
 
 struct IpConnGuard {
     ip: std::net::IpAddr,
@@ -285,6 +313,22 @@ impl TcpDaemon {
         let unauth_sem = Arc::new(Semaphore::new(self.max_unauth_conns));
         let auth_sem = Arc::new(Semaphore::new(self.max_auth_conns));
 
+        let leases_cleanup = self.leases.clone();
+        let limiter_cleanup = self.rate_limiter.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                let now = Instant::now();
+                prune_expired_leases(&mut *leases_cleanup.lock().await, now);
+                prune_rate_limiter(
+                    &mut *limiter_cleanup.lock().await,
+                    now,
+                    MAX_RATE_LIMITER_IPS,
+                );
+            }
+        });
+
         loop {
             let (stream, peer_addr) = match listener.accept().await {
                 Ok(res) => res,
@@ -379,6 +423,10 @@ async fn handle_client(
     // Check IP rate limits
     {
         let mut limiter = rate_limiter.lock().await;
+        let now = Instant::now();
+        if !limiter.contains_key(&peer_addr.ip()) && limiter.len() >= MAX_RATE_LIMITER_IPS {
+            prune_rate_limiter(&mut limiter, now, MAX_RATE_LIMITER_IPS);
+        }
         let tracker = limiter.entry(peer_addr.ip()).or_insert_with(IpTracker::new);
         if let Err(code) = tracker.check_allowed() {
             let mut framed = Framed::new(stream, FrameCodec::new());
@@ -454,6 +502,8 @@ async fn handle_client(
             return Ok(());
         }
     };
+
+    let mut session_leases: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
 
     loop {
         let frame = match tokio::time::timeout(idle_timeout, framed.next()).await {
@@ -585,7 +635,25 @@ async fn handle_client(
                     expires_at: Instant::now() + Duration::from_millis(2000),
                 };
 
-                leases.lock().await.insert(lease_token, lease);
+                let mut leases_guard = leases.lock().await;
+                let now_inst = Instant::now();
+                prune_expired_leases(&mut leases_guard, now_inst);
+                session_leases.retain(|tok| leases_guard.contains_key(tok));
+
+                if session_leases.len() >= MAX_SESSION_LEASES || leases_guard.len() >= MAX_GLOBAL_LEASES {
+                    drop(leases_guard);
+                    drop(st);
+                    let fail = AuthFailMsg {
+                        error_code: ErrorCode::RateLimited.as_u16(),
+                        reason: "Too many active append leases".into(),
+                    };
+                    framed.send(fail.to_frame(stream_id)?).await?;
+                    continue;
+                }
+
+                leases_guard.insert(lease_token, lease);
+                session_leases.insert(lease_token);
+                drop(leases_guard);
                 drop(st);
 
                 let chal = AppendChallengeMsg {
@@ -602,6 +670,7 @@ async fn handle_client(
                 let commit = AppendCommitMsg::from_payload(&frame.payload)?;
 
                 let lease = leases.lock().await.remove(&commit.lease_token);
+                session_leases.remove(&commit.lease_token);
                 let lease = match lease {
                     Some(l) => {
                         if Instant::now() > l.expires_at {
@@ -909,5 +978,73 @@ fn query_result_to_rows(qr: ink_query::QueryResult) -> (Vec<String>, Vec<serde_j
             })];
             (cols, rows)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn test_prune_expired_leases() {
+        let now = Instant::now();
+        let mut leases = HashMap::new();
+        leases.insert(
+            [1u8; 16],
+            AppendLease {
+                _lease_token: [1u8; 16],
+                table_name: "sales".into(),
+                author: [0u8; 32],
+                record_id: 1,
+                timestamp_us: 100,
+                _canonical_record_hash: [0u8; 32],
+                data: vec![1, 2, 3],
+                expires_at: now - Duration::from_millis(10),
+            },
+        );
+        leases.insert(
+            [2u8; 16],
+            AppendLease {
+                _lease_token: [2u8; 16],
+                table_name: "sales".into(),
+                author: [0u8; 32],
+                record_id: 2,
+                timestamp_us: 200,
+                _canonical_record_hash: [0u8; 32],
+                data: vec![4, 5, 6],
+                expires_at: now + Duration::from_secs(2),
+            },
+        );
+
+        prune_expired_leases(&mut leases, now);
+        assert_eq!(leases.len(), 1);
+        assert!(leases.contains_key(&[2u8; 16]));
+    }
+
+    #[test]
+    fn test_prune_rate_limiter_evicts_inactive_and_caps_size() {
+        let now = Instant::now();
+        let mut limiter = HashMap::new();
+
+        let stale_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let mut stale_tracker = IpTracker::new();
+        stale_tracker.last_attempt = now - RATE_LIMITER_IDLE_TTL - Duration::from_secs(1);
+        limiter.insert(stale_ip, stale_tracker);
+
+        let active_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let mut active_1 = IpTracker::new();
+        active_1.last_attempt = now - Duration::from_secs(10);
+        limiter.insert(active_ip_1, active_1);
+
+        let active_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+        let mut active_2 = IpTracker::new();
+        active_2.last_attempt = now - Duration::from_secs(2);
+        limiter.insert(active_ip_2, active_2);
+
+        prune_rate_limiter(&mut limiter, now, 2);
+        assert!(!limiter.contains_key(&stale_ip));
+        assert_eq!(limiter.len(), 1);
+        assert!(limiter.contains_key(&active_ip_2));
     }
 }
