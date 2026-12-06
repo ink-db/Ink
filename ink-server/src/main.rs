@@ -355,7 +355,7 @@ fn main() -> Result<()> {
                 .context("No query provided. Usage: ink query \"<IQL statement>\"")?;
 
             let caller_pub = keypair.as_ref().map(|k| k.public_key());
-            let result = query_authenticated(&mut store, &query_str, caller_pub.as_ref())
+            let result = query_authenticated(&mut store, &query_str, caller_pub.as_ref(), false)
                 .map_err(anyhow::Error::msg)
                 .context("Failed to execute query")?;
 

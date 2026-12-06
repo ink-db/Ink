@@ -226,14 +226,30 @@ pub fn authorize_statement(
     Ok(())
 }
 
-/// Execute an AST statement against an open `Store`.
+/// Execute an AST statement against an open `Store` (local context).
 pub fn execute(stmt: Statement, store: &mut Store) -> Result<QueryResult, String> {
+    execute_with_context(stmt, store, false)
+}
+
+/// Execute an AST statement against an open `Store`, enforcing remote execution restrictions
+/// when `is_remote` is `true` (e.g. forbidding `SIGNED WITH` local key file loading).
+pub fn execute_with_context(
+    stmt: Statement,
+    store: &mut Store,
+    is_remote: bool,
+) -> Result<QueryResult, String> {
     match stmt {
         Statement::Append {
             table,
             data,
             signed_with,
         } => {
+            if is_remote && signed_with.is_some() {
+                return Err(
+                    "Access denied: SIGNED WITH is not permitted in remote queries; use AppendInit/AppendCommit"
+                        .to_string(),
+                );
+            }
             let keypair = match signed_with {
                 Some(p) => Some(
                     Keypair::load_from_file(Path::new(&p))
@@ -258,6 +274,12 @@ pub fn execute(stmt: Statement, store: &mut Store) -> Result<QueryResult, String
             reason,
             signed_with,
         } => {
+            if is_remote && signed_with.is_some() {
+                return Err(
+                    "Access denied: SIGNED WITH is not permitted in remote queries; use AppendInit/AppendCommit"
+                        .to_string(),
+                );
+            }
             let keypair = match signed_with {
                 Some(p) => Some(
                     Keypair::load_from_file(Path::new(&p))
@@ -761,8 +783,12 @@ mod tests {
             )
             .unwrap();
 
-        let res_anon =
-            crate::query_authenticated(&mut store, r#"APPEND TO "sales" { "amount": 100 }"#, None);
+        let res_anon = crate::query_authenticated(
+            &mut store,
+            r#"APPEND TO "sales" { "amount": 100 }"#,
+            None,
+            false,
+        );
         assert!(res_anon.is_err());
         assert!(res_anon.unwrap_err().contains("Access denied"));
 
@@ -770,6 +796,7 @@ mod tests {
             &mut store,
             r#"APPEND TO "sales" { "amount": 100 }"#,
             Some(&bob_kp.public_key()),
+            false,
         );
         assert!(res_bob_write.is_err());
         assert!(res_bob_write.unwrap_err().contains("Access denied"));
@@ -778,6 +805,7 @@ mod tests {
             &mut store,
             r#"APPEND TO "sales" { "amount": 100 }"#,
             Some(&alice_kp.public_key()),
+            false,
         );
         assert!(res_alice_write.is_ok());
 
@@ -785,6 +813,7 @@ mod tests {
             &mut store,
             r#"READ FROM "sales""#,
             Some(&alice_kp.public_key()),
+            false,
         );
         assert!(res_alice_read.is_err());
 
@@ -792,6 +821,7 @@ mod tests {
             &mut store,
             r#"READ FROM "sales""#,
             Some(&bob_kp.public_key()),
+            false,
         );
         assert!(res_bob_read.is_ok());
 
@@ -799,7 +829,62 @@ mod tests {
             &mut store,
             r#"READ FROM "invoices""#,
             Some(&bob_kp.public_key()),
+            false,
         );
         assert!(res_bob_invoices.is_err());
+    }
+
+    #[test]
+    fn test_remote_signed_with_rejected() {
+        let dir = tempdir().unwrap();
+        let (mut store, admin_kp) = Store::init_with_admin(dir.path(), None).unwrap();
+        let alice_kp = Keypair::generate();
+        let key_path = dir.path().join("server_secret.key");
+        admin_kp.save_to_file(&key_path).unwrap();
+
+        store
+            .grant(
+                &admin_kp,
+                alice_kp.public_key(),
+                "alice",
+                Role::Writer,
+                vec!["sales".to_string()],
+                None,
+            )
+            .unwrap();
+
+        let iql_append = format!(
+            r#"APPEND TO "sales" {{ "amount": 100 }} SIGNED WITH "{}""#,
+            key_path.to_string_lossy().replace('\\', "\\\\")
+        );
+        let res_append = crate::query_authenticated(
+            &mut store,
+            &iql_append,
+            Some(&alice_kp.public_key()),
+            true,
+        );
+        assert!(res_append.is_err());
+        assert!(res_append.unwrap_err().contains("SIGNED WITH"));
+
+        let ok_local = crate::query_authenticated(
+            &mut store,
+            &iql_append,
+            Some(&alice_kp.public_key()),
+            false,
+        );
+        assert!(ok_local.is_ok());
+
+        let iql_correct = format!(
+            r#"CORRECT record #2 WITH {{ "amount": 200 }}, reason: "fix" SIGNED WITH "{}""#,
+            key_path.to_string_lossy().replace('\\', "\\\\")
+        );
+        let res_correct = crate::query_authenticated(
+            &mut store,
+            &iql_correct,
+            Some(&alice_kp.public_key()),
+            true,
+        );
+        assert!(res_correct.is_err());
+        assert!(res_correct.unwrap_err().contains("SIGNED WITH"));
     }
 }

@@ -20,7 +20,8 @@ pub mod parser;
 
 pub use ast::{FilterExpr, LiteralValue, OrderBy, OrderDirection, Statement};
 pub use evaluator::{
-    authorize_statement, execute, QueryResult, RecordSummary, StatusSummary, VerifySummary,
+    authorize_statement, execute, execute_with_context, QueryResult, RecordSummary, StatusSummary,
+    VerifySummary,
 };
 pub use parser::Parser;
 
@@ -31,17 +32,20 @@ use ink_core::Store;
 /// If the database has active access controls configured in `_ink_access`, this will fail with
 /// an authentication error. For authenticated execution, use [`query_authenticated`].
 pub fn query(store: &mut Store, query_str: &str) -> Result<QueryResult, String> {
-    query_authenticated(store, query_str, None)
+    query_authenticated(store, query_str, None, false)
 }
 
 /// Parse an IQL query string, validate permissions against the database's `_ink_access`
 /// registry using the caller's Ed25519 public key, and execute the statement.
+///
+/// When `is_remote` is `true`, server-side filesystem key loading (`SIGNED WITH`) is rejected.
 pub fn query_authenticated(
     store: &mut Store,
     query_str: &str,
     caller_key: Option<&[u8; 32]>,
+    is_remote: bool,
 ) -> Result<QueryResult, String> {
     let statement: Statement = Parser::parse_str(query_str)?;
     authorize_statement(&statement, store, caller_key)?;
-    execute(statement, store)
+    execute_with_context(statement, store, is_remote)
 }

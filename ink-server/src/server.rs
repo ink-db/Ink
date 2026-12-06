@@ -394,7 +394,7 @@ async fn handle_client(
                 let start = Instant::now();
                 let query_outcome = {
                     let mut st = store.lock().await;
-                    query_authenticated(&mut st, &query_msg.iql, Some(&client_pubkey))
+                    query_authenticated(&mut st, &query_msg.iql, Some(&client_pubkey), true)
                 };
                 match query_outcome {
                     Ok(query_res) => {
