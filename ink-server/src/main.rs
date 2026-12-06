@@ -609,9 +609,20 @@ fn main() -> Result<()> {
         },
 
         Commands::Serve(cmd) => {
+            let tls_config = match (cmd.tls_cert.as_ref(), cmd.tls_key.as_ref()) {
+                (Some(cert), Some(key)) => Some(server::load_tls_config(cert, key)?),
+                (Some(_), None) | (None, Some(_)) => {
+                    anyhow::bail!("Both --tls-cert and --tls-key must be provided together");
+                }
+                (None, None) => None,
+            };
+
             let store = Store::open(&args.dir)
                 .with_context(|| format!("Failed to open database at {:?}", args.dir))?;
-            let daemon = server::TcpDaemon::new(store, cmd.bind, cmd.max_unauth_conns);
+            let mut daemon = server::TcpDaemon::new(store, cmd.bind, cmd.max_unauth_conns);
+            if let Some((acceptor, cert_hash)) = tls_config {
+                daemon = daemon.with_tls(acceptor, cert_hash);
+            }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()

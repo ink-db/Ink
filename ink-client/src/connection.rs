@@ -9,9 +9,62 @@ use ink_proto::{
     HelloReqMsg, ProofReqMsg, ProofRespMsg, QueryCompleteMsg, QueryReqMsg, RowDataMsg,
     RowHeaderMsg, TreeHeadReqMsg, TreeHeadRespMsg, CURRENT_VERSION,
 };
+use std::io::BufReader;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use tokio_util::codec::Framed;
+
+/// Stream wrapper supporting plain TCP or TLS-encrypted TCP connections on the client.
+enum ClientStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for ClientStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ClientStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            ClientStream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ClientStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            ClientStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            ClientStream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ClientStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            ClientStream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ClientStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            ClientStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
 
 /// Tabular query execution result returned by `Connection::query`.
 #[derive(Debug, Clone)]
@@ -39,7 +92,7 @@ pub struct ClientAppendResult {
 
 /// Active authenticated connection to an Ink TCP server daemon.
 pub struct Connection {
-    framed: Framed<TcpStream, FrameCodec>,
+    framed: Framed<ClientStream, FrameCodec>,
     keypair: Keypair,
     session_id: [u8; 16],
     database_id: [u8; 16],
@@ -48,7 +101,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Connect to an Ink TCP server daemon at `addr` and perform the Ed25519 challenge-response handshake.
+    /// Connect to an Ink TCP server daemon at `addr` (plaintext TCP) and perform the Ed25519 challenge-response handshake.
     pub async fn connect(
         addr: &str,
         keypair: &Keypair,
@@ -59,6 +112,101 @@ impl Connection {
             .map_err(|e| ClientError::InvalidAddress(addr.to_string(), e.to_string()))?;
         let _ = stream.set_nodelay(true);
 
+        Self::handshake(ClientStream::Plain(stream), keypair, server_cert_hash).await
+    }
+
+    /// Connect to an Ink TCP server daemon over TLS at `addr` and perform the Ed25519 challenge-response handshake.
+    ///
+    /// If `ca_cert_path` is provided, uses that PEM CA/leaf certificate as the trust anchor;
+    /// otherwise uses Mozilla WebPKI root certificates.
+    pub async fn connect_tls(
+        addr: &str,
+        keypair: &Keypair,
+        ca_cert_path: Option<&Path>,
+        expected_cert_hash: Option<[u8; 32]>,
+    ) -> Result<Self, ClientError> {
+        let mut root_store = rustls::RootCertStore::empty();
+        if let Some(ca_path) = ca_cert_path {
+            let file = std::fs::File::open(ca_path).map_err(|e| {
+                ClientError::KeyError(format!("Failed to open TLS CA cert {}: {}", ca_path.display(), e))
+            })?;
+            let mut reader = BufReader::new(file);
+            let certs = rustls_pemfile::certs(&mut reader)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| ClientError::KeyError(format!("Failed to parse TLS CA cert: {}", e)))?;
+            for cert in certs {
+                root_store.add(cert).map_err(|e| {
+                    ClientError::KeyError(format!("Invalid TLS CA cert: {}", e))
+                })?;
+            }
+        } else {
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| ClientError::KeyError(format!("TLS protocol config failed: {}", e)))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+
+        let host = addr
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(addr)
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let server_name = rustls_pki_types::ServerName::try_from(host.clone()).map_err(|e| {
+            ClientError::InvalidAddress(addr.to_string(), format!("Invalid TLS server name '{}': {}", host, e))
+        })?;
+
+        let stream = TcpStream::connect(addr)
+            .await
+            .map_err(|e| ClientError::InvalidAddress(addr.to_string(), e.to_string()))?;
+        let _ = stream.set_nodelay(true);
+
+        let connector = TlsConnector::from(Arc::new(client_config));
+        let tls_stream = connector
+            .connect(server_name, stream)
+            .await
+            .map_err(ClientError::Io)?;
+
+        let actual_cert_hash = tls_stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(|c| *blake3::hash(c.as_ref()).as_bytes())
+            .ok_or_else(|| ClientError::AuthFailed {
+                code: 0x0403,
+                name: "TLS_NO_CERT".into(),
+                reason: "Server presented no TLS certificate".into(),
+            })?;
+
+        if let Some(exp) = expected_cert_hash {
+            if exp != actual_cert_hash {
+                return Err(ClientError::AuthFailed {
+                    code: 0x0403,
+                    name: "TLS_CERT_MISMATCH".into(),
+                    reason: "Server TLS certificate hash does not match expected hash".into(),
+                });
+            }
+        }
+
+        Self::handshake(
+            ClientStream::Tls(Box::new(tls_stream)),
+            keypair,
+            Some(actual_cert_hash),
+        )
+        .await
+    }
+
+    async fn handshake(
+        stream: ClientStream,
+        keypair: &Keypair,
+        server_cert_hash: Option<[u8; 32]>,
+    ) -> Result<Self, ClientError> {
         let mut framed = Framed::new(stream, FrameCodec::new());
 
         // Step 1: Send HELLO_REQ

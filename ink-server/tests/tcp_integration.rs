@@ -138,3 +138,79 @@ async fn test_tcp_handshake_auth_append_and_query() {
         other => panic!("Expected AccessDenied, got {:?}", other),
     }
 }
+
+#[tokio::test]
+async fn test_tls_handshake_cert_hash_binding_and_query() {
+    let dir = tempdir().unwrap();
+    let admin_kp = Keypair::generate();
+    let alice_kp = Keypair::generate();
+
+    let (mut store, _) = Store::init_with_admin(dir.path(), Some(admin_kp.clone())).unwrap();
+    store
+        .grant(
+            &admin_kp,
+            alice_kp.public_key(),
+            "alice",
+            Role::Writer,
+            vec!["sales".to_string()],
+            None,
+        )
+        .unwrap();
+    store
+        .grant(
+            &admin_kp,
+            alice_kp.public_key(),
+            "alice",
+            Role::Reader,
+            vec!["sales".to_string()],
+            None,
+        )
+        .unwrap();
+
+    // Generate self-signed cert for localhost / 127.0.0.1
+    let cert = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
+    let cert_path = dir.path().join("server.crt");
+    let key_path = dir.path().join("server.key");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+
+    let (acceptor, cert_hash) =
+        ink_server::server::load_tls_config(&cert_path, &key_path).unwrap();
+    assert_ne!(cert_hash, [0u8; 32]);
+
+    let (addr, _server_task) =
+        TcpDaemon::start_with_tls(store, "127.0.0.1:0", 50, Some((acceptor, cert_hash)))
+            .await
+            .expect("Failed to start TLS daemon");
+    let addr_str = addr.to_string();
+
+    // Wrong expected cert hash must be rejected
+    let wrong_hash = [0xAA; 32];
+    let err = Connection::connect_tls(&addr_str, &alice_kp, Some(&cert_path), Some(wrong_hash))
+        .await
+        .err()
+        .expect("Mismatched cert hash must fail");
+    assert!(matches!(err, ClientError::AuthFailed { .. }));
+
+    // Correct cert + hash succeeds and binds server_cert_hash into auth digest
+    let mut conn =
+        Connection::connect_tls(&addr_str, &alice_kp, Some(&cert_path), Some(cert_hash))
+            .await
+            .expect("TLS connection should succeed");
+
+    let res = conn
+        .append("sales", "{\"tls\": true}")
+        .await
+        .expect("TLS append should succeed");
+    assert_eq!(res.record_id, 3);
+
+    let qr = conn
+        .query("READ FROM \"sales\"")
+        .await
+        .expect("TLS query should succeed");
+    assert_eq!(qr.rows_returned, 1);
+}

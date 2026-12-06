@@ -13,12 +13,97 @@ use ink_proto::{
 use ink_query::query_authenticated;
 use rand_core::{OsRng, RngCore};
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::net::SocketAddr;
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::Framed;
+
+/// Stream wrapper supporting both plain TCP and TLS-encrypted TCP connections.
+enum ServerStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for ServerStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ServerStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            ServerStream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ServerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            ServerStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            ServerStream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ServerStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            ServerStream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ServerStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            ServerStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Load a PEM certificate chain and private key into a `TlsAcceptor`, returning the
+/// acceptor and the BLAKE3 hash of the leaf DER certificate.
+pub fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<(TlsAcceptor, [u8; 32])> {
+    let cert_file = std::fs::File::open(cert_path)
+        .with_context(|| format!("Failed to open TLS certificate {:?}", cert_path))?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut cert_reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .with_context(|| format!("Failed to parse TLS certificates from {:?}", cert_path))?;
+    if certs.is_empty() {
+        anyhow::bail!("No certificates found in {:?}", cert_path);
+    }
+    let cert_hash = *blake3::hash(certs[0].as_ref()).as_bytes();
+
+    let key_file = std::fs::File::open(key_path)
+        .with_context(|| format!("Failed to open TLS private key {:?}", key_path))?;
+    let mut key_reader = BufReader::new(key_file);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .with_context(|| format!("Failed to parse TLS private key from {:?}", key_path))?
+        .ok_or_else(|| anyhow::anyhow!("No private key found in {:?}", key_path))?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("Failed to configure TLS protocol versions")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("Failed to configure TLS server certificate and key")?;
+
+    Ok((TlsAcceptor::from(Arc::new(server_config)), cert_hash))
+}
 
 /// Active reservation lease for a remote two-step signed append.
 #[derive(Debug, Clone)]
@@ -93,6 +178,7 @@ pub struct TcpDaemon {
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
     bind_addr: String,
     max_unauth_conns: usize,
+    tls: Option<(TlsAcceptor, [u8; 32])>,
 }
 
 impl TcpDaemon {
@@ -104,7 +190,14 @@ impl TcpDaemon {
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
             bind_addr,
             max_unauth_conns,
+            tls: None,
         }
+    }
+
+    /// Enable TLS encryption on this daemon using the given acceptor and leaf certificate hash.
+    pub fn with_tls(mut self, acceptor: TlsAcceptor, cert_hash: [u8; 32]) -> Self {
+        self.tls = Some((acceptor, cert_hash));
+        self
     }
 
     /// Bind to address, spawn the accept loop in a background task, and return the local `SocketAddr` and handle.
@@ -112,6 +205,16 @@ impl TcpDaemon {
         store: Store,
         bind_addr: &str,
         max_unauth_conns: usize,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)> {
+        Self::start_with_tls(store, bind_addr, max_unauth_conns, None).await
+    }
+
+    /// Bind to address with optional TLS, spawn the accept loop, and return the local `SocketAddr` and handle.
+    pub async fn start_with_tls(
+        store: Store,
+        bind_addr: &str,
+        max_unauth_conns: usize,
+        tls: Option<(TlsAcceptor, [u8; 32])>,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)> {
         let listener = TcpListener::bind(bind_addr)
             .await
@@ -124,6 +227,7 @@ impl TcpDaemon {
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
             bind_addr: bind_addr.to_string(),
             max_unauth_conns,
+            tls,
         });
 
         let handle = tokio::spawn(async move { daemon.run_with_listener(listener).await });
@@ -160,6 +264,7 @@ impl TcpDaemon {
             let store_clone = self.store.clone();
             let leases_clone = self.leases.clone();
             let rate_limiter_clone = self.rate_limiter.clone();
+            let tls_clone = self.tls.clone();
 
             tokio::spawn(async move {
                 let _permit = permit;
@@ -169,6 +274,7 @@ impl TcpDaemon {
                     store_clone,
                     leases_clone,
                     rate_limiter_clone,
+                    tls_clone,
                 )
                 .await
                 {
@@ -186,6 +292,7 @@ impl TcpDaemon {
 
         println!("Ink TCP server listening on {}", self.bind_addr);
         println!("  Wire Protocol:  IWP/1.0");
+        println!("  TLS:            {}", if self.tls.is_some() { "enabled" } else { "disabled" });
         println!("  Max Unauth:     {}", self.max_unauth_conns);
 
         self.run_with_listener(listener).await
@@ -198,6 +305,7 @@ async fn handle_client(
     store: Arc<Mutex<Store>>,
     leases: Arc<Mutex<HashMap<[u8; 16], AppendLease>>>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
+    tls: Option<(TlsAcceptor, [u8; 32])>,
 ) -> Result<()> {
     // Check IP rate limits
     {
@@ -214,12 +322,32 @@ async fn handle_client(
         }
     }
 
-    let mut framed = Framed::new(stream, FrameCodec::new());
+    let (client_stream, server_cert_hash) = match tls {
+        Some((acceptor, cert_hash)) => {
+            let tls_stream = tokio::time::timeout(
+                Duration::from_millis(5000),
+                acceptor.accept(stream),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("TLS handshake timed out"))?
+            .context("TLS handshake failed")?;
+            (ServerStream::Tls(Box::new(tls_stream)), cert_hash)
+        }
+        None => (ServerStream::Plain(stream), [0u8; 32]),
+    };
+
+    let mut framed = Framed::new(client_stream, FrameCodec::new());
 
     // Step 1: Handshake within 5,000 ms timeout
     let handshake_res = tokio::time::timeout(
         Duration::from_millis(5000),
-        perform_handshake(&mut framed, peer_addr, store.clone(), rate_limiter.clone()),
+        perform_handshake(
+            &mut framed,
+            peer_addr,
+            store.clone(),
+            rate_limiter.clone(),
+            server_cert_hash,
+        ),
     )
     .await;
 
@@ -501,10 +629,11 @@ async fn handle_client(
 }
 
 async fn perform_handshake(
-    framed: &mut Framed<TcpStream, FrameCodec>,
+    framed: &mut Framed<ServerStream, FrameCodec>,
     peer_addr: SocketAddr,
     store: Arc<Mutex<Store>>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
+    server_cert_hash: [u8; 32],
 ) -> Result<[u8; 32]> {
     // Step 1: Read HELLO_REQ
     let frame = framed
@@ -574,7 +703,7 @@ async fn perform_handshake(
     }
 
     // Verify signature over canonical challenge digest
-    let digest = compute_auth_digest(&database_id_bytes, &nonce, &session_id, &[0u8; 32]);
+    let digest = compute_auth_digest(&database_id_bytes, &nonce, &session_id, &server_cert_hash);
     let vk = VerifyingKey::from_bytes(&client_pubkey);
 
     let mut sig_valid = false;
