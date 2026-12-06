@@ -26,3 +26,4 @@
 | [0022](./0022-browser-merkle-readability-and-tabs.md) | Browser header layout, Merkle readability, and Access/Status views | 2026-12-06 | Desktop |
 | [0023](./0023-tcp-nodelay-and-ping-latency.md) | TCP_NODELAY, zero-allocation pong, and query flush batching | 2026-12-06 | Network |
 | [0024](./0024-remove-numbered-comments.md) | Remove numbered inline comments | 2026-12-06 | Maintenance |
+| [0025](./0025-browser-remote-backend.md) | Ink Browser remote TCP backend | 2026-12-06 | Desktop / Network |

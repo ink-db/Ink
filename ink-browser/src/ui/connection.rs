@@ -4,6 +4,7 @@
 //! recent connections list, secret zeroization, and authentication handling.
 
 use crate::backend::local::LocalBackend;
+use crate::backend::remote::RemoteBackend;
 use crate::backend::Backend;
 use crate::settings::Settings;
 use eframe::egui::{self, Color32, RichText, Ui};
@@ -125,7 +126,7 @@ impl ConnectionView {
                         connected_backend = self.show_local_tab(ui, settings);
                     }
                     ConnectionTab::Server => {
-                        self.show_server_tab(ui, settings);
+                        connected_backend = self.show_server_tab(ui, settings);
                     }
                 }
             });
@@ -277,7 +278,11 @@ impl ConnectionView {
         None
     }
 
-    fn show_server_tab(&mut self, ui: &mut Ui, _settings: &mut Settings) {
+    fn show_server_tab(
+        &mut self,
+        ui: &mut Ui,
+        settings: &mut Settings,
+    ) -> Option<Box<dyn Backend>> {
         ui.label(RichText::new("Server Host:").strong());
         ui.text_edit_singleline(&mut self.remote_host);
 
@@ -323,12 +328,55 @@ impl ConnectionView {
             .button(RichText::new("Connect to Server").strong().size(15.0))
             .clicked()
         {
-            // Milestone B1 note: Server connection is wired in Milestone B5 via RemoteBackend
-            self.error_message = Some(
-                "Remote server connections will be enabled in Milestone B5 (RemoteBackend). Please use 'Open Local Database' for local mode."
-                    .to_string(),
-            );
+            let port: u16 = match self.remote_port.trim().parse() {
+                Ok(p) => p,
+                Err(_) => {
+                    self.error_message = Some("Invalid port number.".to_string());
+                    return None;
+                }
+            };
+            if self.remote_key_path.trim().is_empty() {
+                self.error_message =
+                    Some("Please select an identity key file (no anonymous access)".to_string());
+                return None;
+            }
+
+            let key_path = Path::new(&self.remote_key_path);
+            let pass_opt = if self.remote_passphrase.is_empty() {
+                None
+            } else {
+                Some(self.remote_passphrase.as_str())
+            };
+            let key_res = ink_client::load_key(key_path, pass_opt);
+            self.remote_passphrase.zeroize();
+
+            let keypair = match key_res {
+                Ok(kp) => kp,
+                Err(e) => {
+                    self.error_message = Some(format!("Failed to load key: {e}"));
+                    return None;
+                }
+            };
+
+            match RemoteBackend::connect(self.remote_host.trim(), port, self.remote_tls, keypair) {
+                Ok(backend) => {
+                    settings.add_recent_remote(
+                        self.remote_host.trim(),
+                        port,
+                        self.remote_tls,
+                        &self.remote_key_path,
+                    );
+                    let _ = settings.save();
+                    self.error_message = None;
+                    return Some(Box::new(backend));
+                }
+                Err(e) => {
+                    self.error_message = Some(e.to_string());
+                }
+            }
         }
+
+        None
     }
 }
 

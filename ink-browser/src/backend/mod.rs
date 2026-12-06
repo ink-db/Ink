@@ -5,6 +5,7 @@
 //! remote network access (`RemoteBackend`) to present an identical API.
 
 pub mod local;
+pub mod remote;
 
 use crate::error::BackendError;
 use ink_core::auth::Role;
