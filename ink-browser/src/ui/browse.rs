@@ -253,6 +253,51 @@ impl BrowseView {
         self.render_modals(ui, backend, table);
     }
 
+    /// Load a specific record by ID, switch to its table, and open the Record Details modal.
+    pub fn open_record_details(&mut self, backend: &dyn Backend, record_id: u64) -> Option<String> {
+        match backend.get_record(record_id) {
+            Ok(rec) => {
+                let table = rec.table.clone();
+                self.current_page = 0;
+                self.load_page(backend, &table);
+                self.detail_record = Some(rec);
+                self.history_chain = None;
+                Some(table)
+            }
+            Err(e) => {
+                self.error_message = Some(format!("Failed to open record #{record_id}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Load a specific record's history chain, switch to its table, and open the History modal.
+    pub fn open_record_history(&mut self, backend: &dyn Backend, record_id: u64) -> Option<String> {
+        match backend.get_record(record_id) {
+            Ok(rec) => {
+                let table = rec.table.clone();
+                let target_id = rec.correction_of.unwrap_or(rec.id);
+                self.current_page = 0;
+                self.load_page(backend, &table);
+                match backend.get_history(target_id) {
+                    Ok(chain) => {
+                        self.history_chain = Some((target_id, chain));
+                        self.detail_record = None;
+                    }
+                    Err(e) => {
+                        self.error_message =
+                            Some(format!("Failed to load history for #{target_id}: {e}"));
+                    }
+                }
+                Some(table)
+            }
+            Err(e) => {
+                self.error_message = Some(format!("Failed to load record #{record_id}: {e}"));
+                None
+            }
+        }
+    }
+
     /// Load the current page of records from the backend.
     pub fn load_page(&mut self, backend: &dyn Backend, table: &str) {
         let offset = self.current_page * self.page_size;

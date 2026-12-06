@@ -1,17 +1,34 @@
-//! Interactive view of the global Merkle tree with pan, zoom, and audit path inspection.
+//! Interactive view of the global Merkle tree with pan, zoom, record summaries, and navigation actions.
 
-use crate::backend::{Backend, MerkleNodeInfo};
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
+use super::browse::format_timestamp;
+use crate::backend::{Backend, MerkleNodeInfo, RecordDetail};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2,
+};
+use std::collections::HashMap;
+
+/// Navigation action requested by the user from the Merkle tree inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MerkleAction {
+    /// Jump to Browse Data and open the Record Details modal for this record ID.
+    GoToRecord(u64),
+    /// Jump to Browse Data and open the History modal for this record ID.
+    ViewHistory(u64),
+    /// Jump to Proofs tab and generate an inclusion proof for this record ID.
+    CreateProof(u64),
+}
 
 /// Interactive state and canvas renderer for the global Merkle tree.
 pub struct MerkleView {
     nodes: Vec<MerkleNodeInfo>,
+    record_cache: HashMap<u64, RecordDetail>,
     error: Option<String>,
     loaded: bool,
     zoom: f32,
     align_leaves: bool,
     selected_node: Option<usize>,
     hovered_node: Option<usize>,
+    scroll_to_node: Option<usize>,
     search_record_id: String,
     search_message: Option<String>,
     copied_hash: Option<String>,
@@ -21,12 +38,14 @@ impl Default for MerkleView {
     fn default() -> Self {
         Self {
             nodes: Vec::new(),
+            record_cache: HashMap::new(),
             error: None,
             loaded: false,
             zoom: 1.0,
             align_leaves: true,
             selected_node: None,
             hovered_node: None,
+            scroll_to_node: None,
             search_record_id: String::new(),
             search_message: None,
             copied_hash: None,
@@ -36,37 +55,31 @@ impl Default for MerkleView {
 
 impl MerkleView {
     /// Render the Merkle tree view with navigation controls and inspector.
-    pub fn show(&mut self, ui: &mut Ui, backend: &dyn Backend) {
-        ui.heading("Global Merkle Tree");
+    ///
+    /// Returns an optional [`MerkleAction`] when the user clicks a cross-tab navigation button.
+    pub fn show(&mut self, ui: &mut Ui, backend: &dyn Backend) -> Option<MerkleAction> {
+        let mut action: Option<MerkleAction> = None;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Global Merkle Tree");
+            if ui.button("Refresh tree").clicked() || !self.loaded {
+                self.reload(backend);
+            }
+        });
         ui.label(
-            "Visual representation of the append-only Merkle tree. Leaves represent committed \
-             records; internal nodes combine child hashes. Select a record to trace its inclusion proof path.",
+            "Each leaf is a committed database record. Internal nodes combine child hashes up to the Root (Tree Head). Click any node to inspect details or jump directly to the record.",
         );
 
-        if ui.button("Refresh tree").clicked() || !self.loaded {
-            self.loaded = true;
-            match backend.get_merkle_nodes() {
-                Ok(nodes) => {
-                    self.nodes = nodes;
-                    self.error = None;
-                    self.selected_node = None;
-                    self.hovered_node = None;
-                }
-                Err(error) => {
-                    self.nodes.clear();
-                    self.error = Some(error.to_string());
-                }
-            }
-        }
-
         if let Some(error) = &self.error {
+            ui.add_space(6.0);
             ui.colored_label(Color32::LIGHT_RED, error);
-            return;
+            return None;
         }
 
         if self.nodes.is_empty() {
+            ui.add_space(6.0);
             ui.label("The database has no records.");
-            return;
+            return None;
         }
 
         let root_hash = self.nodes[0].hash;
@@ -79,19 +92,17 @@ impl MerkleView {
             .unwrap_or(0);
 
         let parents = build_parents(&self.nodes);
+        let leaf_ranges = compute_leaf_ranges(&self.nodes);
         let layout = compute_layout(&self.nodes, leaf_count, self.align_leaves);
 
         // --- Toolbar ---
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!("Records: {leaf_count}"));
             ui.separator();
-            ui.label("Root:");
-            ui.monospace(hex::encode(root_hash));
-        });
+            ui.label("Tree Head:");
+            ui.monospace(&hex::encode(root_hash)[..16]);
+            ui.separator();
 
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
             ui.label("Zoom:");
             if ui.button("-").clicked() {
                 self.zoom = (self.zoom - 0.15).max(0.15);
@@ -110,17 +121,17 @@ impl MerkleView {
             let available_width = ui.available_width();
             if ui.button("Fit View").clicked() && layout.width > 0.0 {
                 let target_zoom = (available_width - 40.0) / layout.width;
-                self.zoom = target_zoom.clamp(0.15, 2.0);
+                self.zoom = target_zoom.clamp(0.15, 1.5);
             }
 
             ui.separator();
-            ui.checkbox(&mut self.align_leaves, "Align leaves at bottom");
+            ui.checkbox(&mut self.align_leaves, "Align leaves");
 
             ui.separator();
             ui.label("Find record #:");
             let search_edit = ui.add(
                 egui::TextEdit::singleline(&mut self.search_record_id)
-                    .desired_width(70.0)
+                    .desired_width(64.0)
                     .hint_text("ID"),
             );
             let enter_pressed =
@@ -133,6 +144,7 @@ impl MerkleView {
                         .position(|n| n.leaf_index == Some(target_id))
                     {
                         self.selected_node = Some(idx);
+                        self.scroll_to_node = Some(idx);
                         self.search_message = None;
                     } else {
                         self.search_message =
@@ -150,47 +162,117 @@ impl MerkleView {
 
         ui.separator();
 
-        // Calculate audit path for the selected node
+        // Calculate audit path for the active node
         let active_node = self.hovered_node.or(self.selected_node);
         let audit_info =
             active_node.map(|node_idx| compute_audit_path(node_idx, &self.nodes, &parents));
 
-        // Render Canvas inside a 2D ScrollArea
+        // Reserve exact vertical space for the bottom inspector card so there is zero overlap
+        let inspector_reserved = if self.selected_node.is_some() {
+            165.0
+        } else {
+            28.0
+        };
+        let canvas_max_height = (ui.available_height() - inspector_reserved).max(160.0);
+
         let scaled_width = (layout.width * self.zoom).max(400.0);
-        let scaled_height = (layout.height * self.zoom).max(250.0);
+        let scaled_height = (layout.height * self.zoom).max(220.0);
 
         egui::ScrollArea::both()
+            .id_salt("merkle_tree_scroll")
             .auto_shrink([false; 2])
-            .max_height(ui.available_height() - 140.0)
+            .max_height(canvas_max_height)
             .show(ui, |ui| {
                 let (rect, response) = ui.allocate_exact_size(
                     Vec2::new(scaled_width, scaled_height),
                     Sense::click_and_drag(),
                 );
 
-                self.render_tree(ui, &response, rect, &layout, &audit_info);
+                // Drag-to-pan support
+                if response.dragged() {
+                    ui.scroll_with_delta(response.drag_delta());
+                }
+
+                // Auto-scroll to searched/jumped node
+                if let Some(target_idx) = self.scroll_to_node.take() {
+                    if let Some(pos) = layout.positions.get(target_idx) {
+                        let origin = rect.min + Vec2::new(20.0 * self.zoom, 20.0 * self.zoom);
+                        let screen_pos = origin + Vec2::new(pos.x * self.zoom, pos.y * self.zoom);
+                        ui.scroll_to_rect(
+                            Rect::from_center_size(screen_pos, Vec2::splat(160.0)),
+                            Some(egui::Align::Center),
+                        );
+                    }
+                }
+
+                self.render_tree(
+                    ui,
+                    &response,
+                    rect,
+                    &layout,
+                    &leaf_ranges,
+                    &audit_info,
+                    leaf_count,
+                );
             });
+
+        ui.separator();
 
         // --- Bottom Inspector Card ---
         if let Some(selected_idx) = self.selected_node {
-            ui.separator();
-            self.render_inspector(ui, selected_idx, &parents);
+            action = self.render_inspector(ui, selected_idx, &parents, &leaf_ranges);
+        } else {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    Color32::GRAY,
+                    "Tip: Click any node in the tree to inspect its record details, trace its inclusion proof path, or jump to Browse Data.",
+                );
+            });
+        }
+
+        action
+    }
+
+    fn reload(&mut self, backend: &dyn Backend) {
+        self.loaded = true;
+        self.record_cache.clear();
+        match backend.get_merkle_nodes() {
+            Ok(nodes) => {
+                // Pre-fetch record metadata so leaves show table names & correction badges
+                for node in &nodes {
+                    if let Some(rec_id) = node.leaf_index {
+                        if let Ok(detail) = backend.get_record(rec_id) {
+                            self.record_cache.insert(rec_id, detail);
+                        }
+                    }
+                }
+                self.nodes = nodes;
+                self.error = None;
+                self.selected_node = None;
+                self.hovered_node = None;
+            }
+            Err(error) => {
+                self.nodes.clear();
+                self.error = Some(error.to_string());
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_tree(
         &mut self,
         ui: &mut Ui,
         response: &Response,
         canvas_rect: Rect,
         layout: &MerkleLayout,
+        leaf_ranges: &[Option<(u64, u64)>],
         audit_info: &Option<AuditPathInfo>,
+        leaf_count: u64,
     ) {
         let painter = ui.painter_at(canvas_rect);
         let origin = canvas_rect.min + Vec2::new(20.0 * self.zoom, 20.0 * self.zoom);
         let zoom = self.zoom;
 
-        // Map layout positions to screen coordinates
         let screen_positions: Vec<Pos2> = layout
             .positions
             .iter()
@@ -219,10 +301,10 @@ impl MerkleView {
             }
         }
 
-        // Determine node hit under mouse pointer
+        // Hit-testing for hover & click
         let mouse_pos = response.hover_pos();
         let mut hovered = None;
-        let hit_radius = (16.0 * zoom).max(10.0);
+        let hit_radius = (18.0 * zoom).max(11.0);
 
         if let Some(mouse) = mouse_pos {
             for (index, &pos) in screen_positions.iter().enumerate() {
@@ -245,13 +327,17 @@ impl MerkleView {
         for (index, node) in self.nodes.iter().enumerate() {
             let pos = screen_positions[index];
 
-            // Culling: skip drawing if node is far outside the visible viewport
-            if !ui.clip_rect().expand(60.0).contains(pos) {
+            if !ui.clip_rect().expand(80.0).contains(pos) {
                 continue;
             }
 
             let is_root = index == 0;
-            let is_leaf = node.leaf_index.is_some();
+            let is_correction = node
+                .leaf_index
+                .and_then(|id| self.record_cache.get(&id))
+                .map(|rec| rec.is_correction)
+                .unwrap_or(false);
+
             let is_selected = Some(index) == self.selected_node;
             let is_hovered = Some(index) == self.hovered_node;
             let is_in_path = audit_info
@@ -263,16 +349,16 @@ impl MerkleView {
                 .map(|info| info.sibling_nodes.contains(&index))
                 .unwrap_or(false);
 
-            // Node Circle Color
             let fill_color = if is_root {
-                Color32::from_rgb(225, 155, 30) // Amber / Gold for Root
-            } else if is_leaf {
-                Color32::from_rgb(40, 145, 90) // Emerald for Leaves
+                Color32::from_rgb(225, 155, 30)
+            } else if is_correction {
+                Color32::from_rgb(220, 115, 45)
+            } else if node.leaf_index.is_some() {
+                Color32::from_rgb(40, 145, 90)
             } else {
-                Color32::from_rgb(55, 110, 180) // Slate Blue for Internal Nodes
+                Color32::from_rgb(55, 110, 180)
             };
 
-            // Halo / Rings for Selection or Hover
             if is_selected {
                 painter.circle_stroke(
                     pos,
@@ -297,15 +383,38 @@ impl MerkleView {
 
             painter.circle_filled(pos, base_radius, fill_color);
 
-            // Badges / Labels (only when zoomed in enough to prevent overlapping clutter)
-            if zoom >= 0.55 {
-                let (label_text, label_color) = if let Some(rec_id) = node.leaf_index {
+            // Human-readable pill labels
+            if zoom >= 0.50 {
+                let (label_text, label_color) = if is_root {
                     (
-                        format!("Record #{rec_id}"),
-                        Color32::from_rgb(160, 240, 190),
+                        format!("ROOT ({leaf_count})"),
+                        Color32::from_rgb(255, 220, 130),
                     )
-                } else if is_root {
-                    ("ROOT".to_string(), Color32::from_rgb(255, 215, 120))
+                } else if let Some(rec_id) = node.leaf_index {
+                    if let Some(detail) = self.record_cache.get(&rec_id) {
+                        let short_tbl = truncate_text(&detail.table, 12);
+                        if detail.is_correction {
+                            (
+                                format!("#{rec_id} [CORR] {short_tbl}"),
+                                Color32::from_rgb(255, 195, 140),
+                            )
+                        } else {
+                            (
+                                format!("#{rec_id} · {short_tbl}"),
+                                Color32::from_rgb(165, 245, 195),
+                            )
+                        }
+                    } else {
+                        (
+                            format!("Record #{rec_id}"),
+                            Color32::from_rgb(165, 245, 195),
+                        )
+                    }
+                } else if let Some((min_id, max_id)) = leaf_ranges.get(index).copied().flatten() {
+                    (
+                        format!("#{min_id}–#{max_id}"),
+                        Color32::from_rgb(195, 220, 245),
+                    )
                 } else {
                     (
                         format!("{}…", &hex::encode(node.hash)[..6]),
@@ -314,9 +423,8 @@ impl MerkleView {
                 };
 
                 let font_size = (11.0 * zoom).clamp(9.0, 12.0);
-                let text_pos = pos + Vec2::new(0.0, base_radius + 3.0);
+                let text_pos = pos + Vec2::new(0.0, base_radius + 4.0);
 
-                // Subtle dark background pill behind label for anti-clutter readability
                 let text_layout = painter.layout_no_wrap(
                     label_text.clone(),
                     FontId::proportional(font_size),
@@ -329,7 +437,7 @@ impl MerkleView {
                 painter.rect_filled(
                     pill_rect,
                     3.0,
-                    Color32::from_rgba_premultiplied(20, 24, 32, 215),
+                    Color32::from_rgba_premultiplied(20, 24, 32, 225),
                 );
 
                 painter.text(
@@ -339,115 +447,240 @@ impl MerkleView {
                     FontId::proportional(font_size),
                     label_color,
                 );
-
-                if zoom >= 0.85 {
-                    let hash_prefix = format!("{:.8}", hex::encode(node.hash));
-                    painter.text(
-                        text_pos + Vec2::new(0.0, font_size + 4.0),
-                        Align2::CENTER_TOP,
-                        hash_prefix,
-                        FontId::monospace((9.0 * zoom).clamp(8.0, 10.0)),
-                        Color32::from_rgb(150, 165, 185),
-                    );
-                }
             }
         }
 
-        // Show rich tooltip if hovering over a node
+        // Rich tooltip on hover
         if let Some(hovered_idx) = self.hovered_node {
             let node = &self.nodes[hovered_idx];
             let hash_hex = hex::encode(node.hash);
-            let title = if hovered_idx == 0 {
-                "Root Node (Tree Head)".to_string()
-            } else if let Some(id) = node.leaf_index {
-                format!("Record #{id} (Leaf Node)")
-            } else {
-                format!("Internal Node #{hovered_idx}")
-            };
 
             response.clone().on_hover_ui_at_pointer(|ui| {
-                ui.heading(title);
-                ui.label(format!("Hash: {hash_hex}"));
-                if let Some(left) = node.left {
-                    ui.label(format!("Left child: #{left}"));
+                if hovered_idx == 0 {
+                    ui.heading(format!("Root Node (Tree Head · {leaf_count} records)"));
+                    ui.label("Cryptographically commits to every record in the database.");
+                } else if let Some(id) = node.leaf_index {
+                    if let Some(rec) = self.record_cache.get(&id) {
+                        let kind = if let Some(orig) = rec.correction_of {
+                            format!("Correction of #{orig}")
+                        } else {
+                            "Record".to_string()
+                        };
+                        ui.heading(format!("{kind} #{id} in '{}'", rec.table));
+                        ui.label(format!("Time: {}", format_timestamp(rec.timestamp)));
+                        ui.label(format!("Data: {}", truncate_text(&rec.data_json, 80)));
+                    } else {
+                        ui.heading(format!("Record #{id} (Leaf Node)"));
+                    }
+                } else if let Some((min_id, max_id)) =
+                    leaf_ranges.get(hovered_idx).copied().flatten()
+                {
+                    let count = max_id - min_id + 1;
+                    ui.heading(format!("Subtree Node (#{min_id}–#{max_id})"));
+                    ui.label(format!(
+                        "Combines {count} records via BLAKE3(0x01 || Left || Right)."
+                    ));
                 }
-                if let Some(right) = node.right {
-                    ui.label(format!("Right child: #{right}"));
-                }
-                ui.label("Click to select and trace proof path");
+                ui.add_space(4.0);
+                ui.monospace(format!("Hash: {}…", &hash_hex[..24]));
+                ui.colored_label(Color32::LIGHT_BLUE, "Click to inspect and jump to record");
             });
         }
     }
 
-    fn render_inspector(&mut self, ui: &mut Ui, selected_idx: usize, parents: &[Option<usize>]) {
+    fn render_inspector(
+        &mut self,
+        ui: &mut Ui,
+        selected_idx: usize,
+        parents: &[Option<usize>],
+        leaf_ranges: &[Option<(u64, u64)>],
+    ) -> Option<MerkleAction> {
         if selected_idx >= self.nodes.len() {
-            return;
+            return None;
         }
 
+        let mut action: Option<MerkleAction> = None;
         let node = &self.nodes[selected_idx];
         let hash_hex = hex::encode(node.hash);
+        let leaf_detail = node
+            .leaf_index
+            .and_then(|id| self.record_cache.get(&id).cloned());
 
-        ui.horizontal(|ui| {
-            let (badge, color) = if selected_idx == 0 {
-                ("ROOT NODE", Color32::from_rgb(255, 190, 40))
-            } else if node.leaf_index.is_some() {
-                ("RECORD LEAF", Color32::from_rgb(60, 200, 120))
-            } else {
-                ("INTERNAL NODE", Color32::from_rgb(80, 150, 240))
-            };
+        egui::Frame::group(ui.style())
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                // Header row: Badge + Title + Actions + Clear
+                ui.horizontal_wrapped(|ui| {
+                    if selected_idx == 0 {
+                        ui.colored_label(Color32::from_rgb(255, 190, 40), "[ROOT NODE]");
+                        ui.strong("Database Tree Head");
+                    } else if let Some(rec_id) = node.leaf_index {
+                        if let Some(ref rec) = leaf_detail {
+                            if let Some(orig) = rec.correction_of {
+                                ui.colored_label(
+                                    Color32::from_rgb(245, 145, 65),
+                                    format!("[CORRECTION OF #{orig}]"),
+                                );
+                            } else {
+                                ui.colored_label(
+                                    Color32::from_rgb(60, 200, 120),
+                                    "[RECORD LEAF]",
+                                );
+                            }
+                            ui.strong(format!("Record #{rec_id} in '{}'", rec.table));
+                        } else {
+                            ui.colored_label(Color32::from_rgb(60, 200, 120), "[RECORD LEAF]");
+                            ui.strong(format!("Record #{rec_id}"));
+                        }
+                    } else {
+                        ui.colored_label(Color32::from_rgb(80, 150, 240), "[SUBTREE NODE]");
+                        if let Some((min_id, max_id)) =
+                            leaf_ranges.get(selected_idx).copied().flatten()
+                        {
+                            let count = max_id - min_id + 1;
+                            ui.strong(format!(
+                                "Covers Records #{min_id}–#{max_id} ({count} records)"
+                            ));
+                        } else {
+                            ui.strong(format!("Internal Node #{selected_idx}"));
+                        }
+                    }
 
-            ui.colored_label(color, format!("[{badge}]"));
+                    ui.separator();
+                    ui.label("Hash:");
+                    ui.monospace(format!("{}…{}", &hash_hex[..12], &hash_hex[52..]));
 
-            if let Some(rec_id) = node.leaf_index {
-                ui.strong(format!("Record #{rec_id}"));
-            } else {
-                ui.strong(format!("Node #{selected_idx}"));
-            }
+                    if ui.button("Copy Full Hash").clicked() {
+                        ui.ctx().copy_text(hash_hex.clone());
+                        self.copied_hash = Some(hash_hex.clone());
+                    }
+                    if self.copied_hash.is_some() {
+                        ui.colored_label(Color32::GREEN, "Copied!");
+                    }
 
-            ui.separator();
-            ui.label("Hash:");
-            ui.monospace(&hash_hex);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Clear").clicked() {
+                            self.selected_node = None;
+                            self.copied_hash = None;
+                        }
+                    });
+                });
 
-            if ui.button("Copy Hash").clicked() {
-                ui.ctx().copy_text(hash_hex.clone());
-                self.copied_hash = Some(hash_hex.clone());
-            }
+                ui.add_space(4.0);
 
-            if self.copied_hash.is_some() {
-                ui.colored_label(Color32::GREEN, "Copied!");
-            }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Clear Selection").clicked() {
-                    self.selected_node = None;
-                    self.copied_hash = None;
+                // Human-readable details row
+                if let Some(ref rec) = leaf_detail {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Time:").strong());
+                        ui.label(format_timestamp(rec.timestamp));
+                        ui.separator();
+                        ui.label(RichText::new("Author:").strong());
+                        ui.label(rec.author_label.as_deref().unwrap_or(&rec.author_hex));
+                        ui.separator();
+                        ui.label(RichText::new("Payload:").strong());
+                        ui.monospace(truncate_text(&rec.data_json, 90));
+                    });
+                } else if node.leaf_index.is_none() {
+                    ui.label(
+                        RichText::new(
+                            "Internal Merkle hash computed from BLAKE3(0x01 || Left Child || Right Child).",
+                        )
+                        .color(Color32::GRAY),
+                    );
                 }
+
+                ui.add_space(6.0);
+
+                // Action & Tree Navigation Buttons
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(rec_id) = node.leaf_index {
+                        let go_label = if leaf_detail
+                            .as_ref()
+                            .map(|r| r.is_correction)
+                            .unwrap_or(false)
+                        {
+                            format!("Go to Change (#{rec_id})")
+                        } else {
+                            format!("Go to Record (#{rec_id})")
+                        };
+                        if ui
+                            .button(RichText::new(go_label).color(Color32::LIGHT_GREEN).strong())
+                            .clicked()
+                        {
+                            action = Some(MerkleAction::GoToRecord(rec_id));
+                        }
+
+                        if ui.button("View History").clicked() {
+                            action = Some(MerkleAction::ViewHistory(rec_id));
+                        }
+
+                        if ui.button("Generate Proof").clicked() {
+                            action = Some(MerkleAction::CreateProof(rec_id));
+                        }
+
+                        ui.separator();
+                    }
+
+                    if let Some(parent_idx) = parents[selected_idx] {
+                        let label = if parent_idx == 0 {
+                            "Go to Root".to_string()
+                        } else {
+                            "Go to Parent".to_string()
+                        };
+                        if ui.button(label).clicked() {
+                            self.selected_node = Some(parent_idx);
+                            self.scroll_to_node = Some(parent_idx);
+                            self.copied_hash = None;
+                        }
+                    }
+
+                    if let Some(left) = node.left {
+                        let left_label = child_button_label("Left", left, &self.nodes, leaf_ranges);
+                        if ui.button(left_label).clicked() {
+                            self.selected_node = Some(left);
+                            self.scroll_to_node = Some(left);
+                            self.copied_hash = None;
+                        }
+                    }
+
+                    if let Some(right) = node.right {
+                        let right_label =
+                            child_button_label("Right", right, &self.nodes, leaf_ranges);
+                        if ui.button(right_label).clicked() {
+                            self.selected_node = Some(right);
+                            self.scroll_to_node = Some(right);
+                            self.copied_hash = None;
+                        }
+                    }
+                });
             });
-        });
 
-        // Navigation links
-        ui.horizontal(|ui| {
-            if let Some(parent_idx) = parents[selected_idx] {
-                if ui.button(format!("Go to Parent (#{parent_idx})")).clicked() {
-                    self.selected_node = Some(parent_idx);
-                    self.copied_hash = None;
-                }
-            }
+        action
+    }
+}
 
-            if let Some(left) = node.left {
-                if ui.button(format!("Left Child (#{left})")).clicked() {
-                    self.selected_node = Some(left);
-                    self.copied_hash = None;
-                }
-            }
+fn child_button_label(
+    side: &str,
+    child_idx: usize,
+    nodes: &[MerkleNodeInfo],
+    leaf_ranges: &[Option<(u64, u64)>],
+) -> String {
+    if let Some(rec_id) = nodes.get(child_idx).and_then(|n| n.leaf_index) {
+        format!("{side}: Record #{rec_id}")
+    } else if let Some((min_id, max_id)) = leaf_ranges.get(child_idx).copied().flatten() {
+        format!("{side}: #{min_id}–#{max_id}")
+    } else {
+        format!("{side} Child")
+    }
+}
 
-            if let Some(right) = node.right {
-                if ui.button(format!("Right Child (#{right})")).clicked() {
-                    self.selected_node = Some(right);
-                    self.copied_hash = None;
-                }
-            }
-        });
+fn truncate_text(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
     }
 }
 
@@ -466,6 +699,42 @@ pub struct AuditPathInfo {
     pub path_nodes: Vec<usize>,
     pub sibling_nodes: Vec<usize>,
     pub path_edges: Vec<(usize, usize)>,
+}
+
+/// Compute the inclusive `[min_leaf_id, max_leaf_id]` range covered by each node.
+pub fn compute_leaf_ranges(nodes: &[MerkleNodeInfo]) -> Vec<Option<(u64, u64)>> {
+    let mut ranges = vec![None; nodes.len()];
+    fn visit(
+        idx: usize,
+        nodes: &[MerkleNodeInfo],
+        ranges: &mut [Option<(u64, u64)>],
+    ) -> Option<(u64, u64)> {
+        if idx >= nodes.len() {
+            return None;
+        }
+        if let Some(existing) = ranges[idx] {
+            return Some(existing);
+        }
+        let node = &nodes[idx];
+        let res = if let Some(leaf) = node.leaf_index {
+            Some((leaf, leaf))
+        } else {
+            let l = node.left.and_then(|c| visit(c, nodes, ranges));
+            let r = node.right.and_then(|c| visit(c, nodes, ranges));
+            match (l, r) {
+                (Some((lmin, lmax)), Some((rmin, rmax))) => Some((lmin.min(rmin), lmax.max(rmax))),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            }
+        };
+        ranges[idx] = res;
+        res
+    }
+
+    if !nodes.is_empty() {
+        visit(0, nodes, &mut ranges);
+    }
+    ranges
 }
 
 /// Compute parent indices for each node in the tree.
@@ -542,7 +811,7 @@ pub fn compute_layout(
     let mut positions = vec![Pos2::ZERO; nodes.len()];
     let mut max_depth = 0;
 
-    let spacing_x = 96.0_f32;
+    let spacing_x = 112.0_f32;
     let spacing_y = 86.0_f32;
 
     let mut ctx = LayoutCtx {
@@ -564,7 +833,7 @@ pub fn compute_layout(
         }
     }
 
-    let width = (leaf_count.max(1) as f32 * spacing_x + 80.0).max(460.0);
+    let width = (leaf_count.max(1) as f32 * spacing_x + 90.0).max(460.0);
     let height = (max_depth as f32 * spacing_y + 110.0).max(260.0);
 
     MerkleLayout {
@@ -596,7 +865,7 @@ fn place_nodes(
     *ctx.max_depth = (*ctx.max_depth).max(depth);
     let node = &ctx.nodes[index];
     let x = if let Some(leaf) = node.leaf_index {
-        leaf as f32 * ctx.spacing_x + 36.0
+        leaf as f32 * ctx.spacing_x + 48.0
     } else {
         let left_x = node
             .left
@@ -644,9 +913,6 @@ mod tests {
 
     #[test]
     fn test_merkle_parents_and_audit_path() {
-        // Tree: Root(0) -> Left(1), Right(2)
-        // Left(1) -> Leaf0(3), Leaf1(4)
-        // Right(2) -> Leaf2(5), Leaf3(6)
         let nodes = vec![
             dummy_node(None, Some(1), Some(2)),
             dummy_node(None, Some(3), Some(4)),
@@ -665,25 +931,27 @@ mod tests {
         assert_eq!(parents[4], Some(1));
 
         let audit = compute_audit_path(3, &nodes, &parents);
-        // Path from leaf 3 to root: 3 -> 1 -> 0
         assert_eq!(audit.path_nodes, vec![3, 1, 0]);
-        // Siblings along path: sibling of 3 is 4, sibling of 1 is 2
         assert_eq!(audit.sibling_nodes, vec![4, 2]);
         assert_eq!(audit.path_edges, vec![(1, 3), (0, 1)]);
+
+        let ranges = compute_leaf_ranges(&nodes);
+        assert_eq!(ranges[0], Some((0, 3)));
+        assert_eq!(ranges[1], Some((0, 1)));
+        assert_eq!(ranges[2], Some((2, 3)));
+        assert_eq!(ranges[3], Some((0, 0)));
     }
 
     #[test]
     fn test_merkle_layout_aligned_leaves() {
-        // Tree with uneven depth: Root(0) -> Left(1) [Leaf 0, 1], Right(2) [Leaf 2]
         let nodes = vec![
             dummy_node(None, Some(1), Some(2)),
             dummy_node(None, Some(3), Some(4)),
-            dummy_node(Some(2), None, None), // Leaf 2 at depth 1
-            dummy_node(Some(0), None, None), // Leaf 0 at depth 2
-            dummy_node(Some(1), None, None), // Leaf 1 at depth 2
+            dummy_node(Some(2), None, None),
+            dummy_node(Some(0), None, None),
+            dummy_node(Some(1), None, None),
         ];
 
-        // 1. With align_leaves = true: all leaves (nodes 2, 3, 4) should have identical Y coordinate
         let layout_aligned = compute_layout(&nodes, 3, true);
         assert_eq!(layout_aligned.max_depth, 2);
         let leaf2_y = layout_aligned.positions[2].y;
@@ -692,7 +960,6 @@ mod tests {
         assert_eq!(leaf2_y, leaf0_y);
         assert_eq!(leaf0_y, leaf1_y);
 
-        // 2. With align_leaves = false: leaf 2 is higher up than leaves 0 and 1
         let layout_natural = compute_layout(&nodes, 3, false);
         assert!(layout_natural.positions[2].y < layout_natural.positions[3].y);
     }

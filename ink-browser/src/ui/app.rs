@@ -1,10 +1,12 @@
 //! Main application state and eframe event loop handler.
 
+use super::access::AccessView;
 use super::browse::BrowseView;
 use super::connection::ConnectionView;
 use super::execute_iql::ExecuteIqlView;
-use super::merkle::MerkleView;
+use super::merkle::{MerkleAction, MerkleView};
 use super::proofs::ProofsView;
+use super::status::StatusView;
 use super::verify::VerifyView;
 use crate::backend::Backend;
 use crate::settings::{Settings, ThemePreference};
@@ -47,6 +49,10 @@ pub struct InkBrowserApp {
     pub proofs_view: ProofsView,
     /// Global Merkle tree view state.
     pub merkle_view: MerkleView,
+    /// Access control registry view state.
+    pub access_view: AccessView,
+    /// Database and replication status view state.
+    pub status_view: StatusView,
     /// Currently active central tab.
     pub active_tab: MainTab,
     /// Ephemeral status bar message.
@@ -67,6 +73,8 @@ impl Default for InkBrowserApp {
             verify_view: VerifyView::default(),
             proofs_view: ProofsView::default(),
             merkle_view: MerkleView::default(),
+            access_view: AccessView::default(),
+            status_view: StatusView::default(),
             active_tab: MainTab::BrowseData,
             status_message: "Ready".to_string(),
             selected_table: None,
@@ -86,6 +94,8 @@ impl InkBrowserApp {
             verify_view: VerifyView::default(),
             proofs_view: ProofsView::default(),
             merkle_view: MerkleView::default(),
+            access_view: AccessView::default(),
+            status_view: StatusView::default(),
             active_tab: MainTab::BrowseData,
             status_message: "Ready".to_string(),
             selected_table: None,
@@ -117,6 +127,8 @@ impl InkBrowserApp {
             verify_view: VerifyView::default(),
             proofs_view: ProofsView::default(),
             merkle_view: MerkleView::default(),
+            access_view: AccessView::default(),
+            status_view: StatusView::default(),
             active_tab: MainTab::BrowseData,
             status_message: "Connected".to_string(),
             selected_table,
@@ -135,6 +147,8 @@ impl InkBrowserApp {
         self.verify_view = VerifyView::default();
         self.proofs_view = ProofsView::default();
         self.merkle_view = MerkleView::default();
+        self.access_view = AccessView::default();
+        self.status_view = StatusView::default();
     }
 }
 
@@ -151,12 +165,12 @@ impl eframe::App for InkBrowserApp {
 
         // Top Header Panel
         egui::Panel::top("top_header").show(ui, |ui| {
+            let mut should_disconnect = false;
             ui.horizontal(|ui| {
                 ui.heading(RichText::new("Ink Browser").strong());
                 ui.label(RichText::new("v0.1.0").color(Color32::GRAY));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut should_disconnect = false;
                     if let Some(ref backend) = self.backend {
                         if ui.button("Disconnect").clicked() {
                             should_disconnect = true;
@@ -204,21 +218,33 @@ impl eframe::App for InkBrowserApp {
                         }
 
                         ui.label(
-                            RichText::new(format!("Key: key_{}...", &session.public_key_hex[..8]))
+                            RichText::new(format!("Key: key_{}…", &session.public_key_hex[..8]))
                                 .monospace(),
                         );
-
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("{}", session.mode)).color(Color32::LIGHT_GREEN),
-                        );
-                    }
-
-                    if should_disconnect {
-                        self.disconnect();
                     }
                 });
             });
+
+            if let Some(ref backend) = self.backend {
+                let session = backend.session_info();
+                let mode_str = session.mode.to_string();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Target:").color(Color32::GRAY).size(11.5));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&mode_str)
+                                .color(Color32::LIGHT_GREEN)
+                                .size(11.5),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&mode_str);
+                });
+            }
+
+            if should_disconnect {
+                self.disconnect();
+            }
         });
 
         // Bottom Status Bar Panel
@@ -290,11 +316,7 @@ impl eframe::App for InkBrowserApp {
             egui::CentralPanel::default().show(ui, |ui| {
                 // Navigation Tab Bar
                 ui.horizontal(|ui| {
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        MainTab::BrowseData,
-                        "Browse Data",
-                    );
+                    ui.selectable_value(&mut self.active_tab, MainTab::BrowseData, "Browse Data");
                     ui.selectable_value(
                         &mut self.active_tab,
                         MainTab::ExecuteIql,
@@ -314,32 +336,60 @@ impl eframe::App for InkBrowserApp {
                 // Tab Content Renderers
                 match self.active_tab {
                     MainTab::BrowseData => {
-                        self.browse_view.show(ui, backend_ref.as_ref(), self.selected_table.as_deref());
+                        self.browse_view.show(
+                            ui,
+                            backend_ref.as_ref(),
+                            self.selected_table.as_deref(),
+                        );
                     }
                     MainTab::ExecuteIql => {
                         self.execute_iql_view.show(ui, backend_ref.as_ref());
                     }
                     MainTab::Verify => {
-                        self.verify_view
-                            .show(ui, backend_ref.as_ref(), self.selected_table.as_deref());
+                        self.verify_view.show(
+                            ui,
+                            backend_ref.as_ref(),
+                            self.selected_table.as_deref(),
+                        );
                     }
                     MainTab::Merkle => {
-                        self.merkle_view.show(ui, backend_ref.as_ref());
+                        if let Some(merkle_action) = self.merkle_view.show(ui, backend_ref.as_ref())
+                        {
+                            match merkle_action {
+                                MerkleAction::GoToRecord(rec_id) => {
+                                    if let Some(tbl) = self
+                                        .browse_view
+                                        .open_record_details(backend_ref.as_ref(), rec_id)
+                                    {
+                                        self.selected_table = Some(tbl);
+                                    }
+                                    self.active_tab = MainTab::BrowseData;
+                                }
+                                MerkleAction::ViewHistory(rec_id) => {
+                                    if let Some(tbl) = self
+                                        .browse_view
+                                        .open_record_history(backend_ref.as_ref(), rec_id)
+                                    {
+                                        self.selected_table = Some(tbl);
+                                    }
+                                    self.active_tab = MainTab::BrowseData;
+                                }
+                                MerkleAction::CreateProof(rec_id) => {
+                                    self.proofs_view
+                                        .inspect_record(backend_ref.as_ref(), rec_id);
+                                    self.active_tab = MainTab::Proofs;
+                                }
+                            }
+                        }
                     }
                     MainTab::Proofs => {
                         self.proofs_view.show(ui, backend_ref.as_ref());
                     }
                     MainTab::Access => {
-                        ui.heading("Access Control & Audit Log");
-                        ui.label(
-                            "Access registry and audit records are available through the current database backend.",
-                        );
+                        self.access_view.show(ui, backend_ref.as_ref());
                     }
                     MainTab::Status => {
-                        ui.heading("Database & Replication Status");
-                        ui.label(
-                            "Replication status depends on the configured database backend.",
-                        );
+                        self.status_view.show(ui, backend_ref.as_ref());
                     }
                 }
             });

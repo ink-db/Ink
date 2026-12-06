@@ -19,6 +19,12 @@ pub struct ProofsView {
 }
 
 impl ProofsView {
+    /// Pre-fill a record ID and immediately generate its inclusion proof.
+    pub fn inspect_record(&mut self, backend: &dyn Backend, record_id: u64) {
+        self.record_id_input = record_id.to_string();
+        self.generate(backend);
+    }
+
     /// Render proof generation, JSON export, and offline verification controls.
     pub fn show(&mut self, ui: &mut Ui, backend: &dyn Backend) {
         ui.heading("Merkle Inclusion Proofs");
