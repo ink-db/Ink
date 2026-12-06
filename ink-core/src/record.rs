@@ -182,6 +182,12 @@ pub fn validate_table_name(name: &str) -> Result<()> {
             max: MAX_TABLE_NAME_SIZE,
         });
     }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(InkError::InvalidTableName(name.to_string()));
+    }
     Ok(())
 }
 
@@ -259,7 +265,22 @@ mod tests {
     fn validate_table_name_ok() {
         assert!(validate_table_name("sales").is_ok());
         assert!(validate_table_name("my_table_123").is_ok());
+        assert!(validate_table_name("audit-log-2026").is_ok());
         assert!(validate_table_name("a").is_ok());
+    }
+
+    #[test]
+    fn validate_table_name_rejects_path_traversal_and_special_chars() {
+        assert!(validate_table_name("../../evil").is_err());
+        assert!(validate_table_name("..\\..\\evil").is_err());
+        assert!(validate_table_name("/etc/passwd").is_err());
+        assert!(validate_table_name("C:\\Windows\\System32").is_err());
+        assert!(validate_table_name("a/b").is_err());
+        assert!(validate_table_name("a\\b").is_err());
+        assert!(validate_table_name("..").is_err());
+        assert!(validate_table_name(".").is_err());
+        assert!(validate_table_name("table:1").is_err());
+        assert!(validate_table_name("table\0name").is_err());
     }
 
     #[test]
