@@ -27,6 +27,10 @@ hex.workspace        = true
 chrono.workspace     = true
 tokio.workspace      = true
 tokio-util.workspace = true
+tokio-rustls.workspace = true
+rustls.workspace     = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
 futures-util.workspace = true
 bytes.workspace      = true
 rand_core.workspace  = true
@@ -36,3 +40,4 @@ uuid.workspace       = true
 
 [dev-dependencies]
 tempfile.workspace   = true
+rcgen.workspace      = true

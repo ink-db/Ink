@@ -138,3 +138,221 @@ async fn test_tcp_handshake_auth_append_and_query() {
         other => panic!("Expected AccessDenied, got {:?}", other),
     }
 }
+
+#[tokio::test]
+async fn test_tls_handshake_cert_hash_binding_and_query() {
+    let dir = tempdir().unwrap();
+    let admin_kp = Keypair::generate();
+    let alice_kp = Keypair::generate();
+
+    let (mut store, _) = Store::init_with_admin(dir.path(), Some(admin_kp.clone())).unwrap();
+    store
+        .grant(
+            &admin_kp,
+            alice_kp.public_key(),
+            "alice",
+            Role::Writer,
+            vec!["sales".to_string()],
+            None,
+        )
+        .unwrap();
+    store
+        .grant(
+            &admin_kp,
+            alice_kp.public_key(),
+            "alice",
+            Role::Reader,
+            vec!["sales".to_string()],
+            None,
+        )
+        .unwrap();
+
+    // Generate self-signed cert for localhost / 127.0.0.1
+    let cert = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .unwrap();
+    let cert_path = dir.path().join("server.crt");
+    let key_path = dir.path().join("server.key");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+
+    let (acceptor, cert_hash) =
+        ink_server::server::load_tls_config(&cert_path, &key_path).unwrap();
+    assert_ne!(cert_hash, [0u8; 32]);
+
+    let (addr, _server_task) =
+        TcpDaemon::start_with_tls(store, "127.0.0.1:0", 50, Some((acceptor, cert_hash)))
+            .await
+            .expect("Failed to start TLS daemon");
+    let addr_str = addr.to_string();
+
+    // Wrong expected cert hash must be rejected
+    let wrong_hash = [0xAA; 32];
+    let err = Connection::connect_tls(&addr_str, &alice_kp, Some(&cert_path), Some(wrong_hash))
+        .await
+        .err()
+        .expect("Mismatched cert hash must fail");
+    assert!(matches!(err, ClientError::AuthFailed { .. }));
+
+    // Correct cert + hash succeeds and binds server_cert_hash into auth digest
+    let mut conn =
+        Connection::connect_tls(&addr_str, &alice_kp, Some(&cert_path), Some(cert_hash))
+            .await
+            .expect("TLS connection should succeed");
+
+    let res = conn
+        .append("sales", "{\"tls\": true}")
+        .await
+        .expect("TLS append should succeed");
+    assert_eq!(res.record_id, 3);
+
+    let qr = conn
+        .query("READ FROM \"sales\"")
+        .await
+        .expect("TLS query should succeed");
+    assert_eq!(qr.rows_returned, 1);
+}
+
+#[tokio::test]
+async fn test_idle_timeout_and_per_ip_connection_limit() {
+    let dir = tempdir().unwrap();
+    let admin_kp = Keypair::generate();
+    let (store, _) = Store::init_with_admin(dir.path(), Some(admin_kp.clone())).unwrap();
+
+    let daemon = TcpDaemon::new(store, "127.0.0.1:0".to_string(), 1).with_limits(
+        10,
+        2,
+        std::time::Duration::from_millis(200),
+    );
+    let (addr, _task) = daemon.start_configured().await.unwrap();
+    let addr_str = addr.to_string();
+
+    let mut conn1 = Connection::connect(&addr_str, &admin_kp, None)
+        .await
+        .expect("conn1 should succeed (unauth_sem=1 must be released after auth)");
+    let mut conn2 = Connection::connect(&addr_str, &admin_kp, None)
+        .await
+        .expect("conn2 should succeed because unauth_sem permit was dropped");
+
+    // Third concurrent connection from 127.0.0.1 exceeds max_conns_per_ip=2
+    let conn3 = Connection::connect(&addr_str, &admin_kp, None).await;
+    assert!(conn3.is_err(), "3rd concurrent connection from same IP must be dropped");
+
+    // Wait past idle_timeout (200ms) so server closes idle connections
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert!(conn1.ping().await.is_err());
+    assert!(conn2.ping().await.is_err());
+}
+
+#[tokio::test]
+async fn test_tree_head_and_proof_acl_enforcement() {
+    let dir = tempdir().unwrap();
+    let admin_kp = Keypair::generate();
+    let alice_kp = Keypair::generate();
+    let (mut store, _) = Store::init_with_admin(dir.path(), Some(admin_kp.clone())).unwrap();
+
+    let payroll_rec = store
+        .append_signed("payroll", b"{\"salary\": 5000}", Some(&admin_kp))
+        .unwrap();
+    let sales_rec = store
+        .append_signed("sales", b"{\"amount\": 100}", Some(&admin_kp))
+        .unwrap();
+
+    store
+        .grant(
+            &admin_kp,
+            alice_kp.public_key(),
+            "alice",
+            Role::Reader,
+            vec!["sales".to_string()],
+            None,
+        )
+        .unwrap();
+
+    let (addr, _task) = TcpDaemon::start(store, "127.0.0.1:0", 50).await.unwrap();
+    let mut conn = Connection::connect(&addr.to_string(), &alice_kp, None)
+        .await
+        .unwrap();
+
+    assert!(conn.get_tree_head("sales").await.is_ok());
+    assert!(conn.get_proof("sales", sales_rec.id).await.is_ok());
+
+    assert!(conn.get_tree_head("payroll").await.is_err());
+    assert!(conn.get_proof("payroll", payroll_rec.id).await.is_err());
+    assert!(
+        conn.get_proof("sales", payroll_rec.id).await.is_err(),
+        "ProofReq must reject record_id belonging to a different table"
+    );
+    assert!(
+        conn.get_proof("sales", 0).await.is_err(),
+        "ProofReq must reject _ink_access record when requesting sales"
+    );
+}
+
+#[tokio::test]
+async fn test_query_row_limit_enforced() {
+    let dir = tempdir().unwrap();
+    let admin_kp = Keypair::generate();
+    let (mut store, _) = Store::init_with_admin(dir.path(), Some(admin_kp.clone())).unwrap();
+    store
+        .grant(
+            &admin_kp,
+            admin_kp.public_key(),
+            "admin",
+            Role::Reader,
+            vec!["sales".to_string()],
+            None,
+        )
+        .unwrap();
+    for i in 0..5 {
+        store
+            .append_signed("sales", format!("{{\"i\": {}}}", i).as_bytes(), Some(&admin_kp))
+            .unwrap();
+    }
+
+    let daemon = TcpDaemon::new(store, "127.0.0.1:0".to_string(), 50)
+        .with_query_limits(2, std::time::Duration::from_secs(5));
+    let (addr, _task) = daemon.start_configured().await.unwrap();
+
+    let mut conn = Connection::connect(&addr.to_string(), &admin_kp, None)
+        .await
+        .unwrap();
+    let err = conn.query("READ FROM \"sales\"").await.unwrap_err();
+    assert!(matches!(err, ClientError::QueryFailed(_)));
+
+    let ok = conn.query("READ FROM \"sales\" LIMIT 2").await.unwrap();
+    assert_eq!(ok.rows_returned, 2);
+}
+
+#[tokio::test]
+async fn test_concurrent_append_init_commit() {
+    let dir = tempdir().unwrap();
+    let admin_kp = Keypair::generate();
+    let (mut store, _) = Store::init_with_admin(dir.path(), Some(admin_kp.clone())).unwrap();
+    store
+        .grant(
+            &admin_kp,
+            admin_kp.public_key(),
+            "admin",
+            Role::Writer,
+            vec!["sales".to_string()],
+            None,
+        )
+        .unwrap();
+
+    let (addr, _task) = TcpDaemon::start(store, "127.0.0.1:0", 50).await.unwrap();
+    let addr_str = addr.to_string();
+
+    let mut conn1 = Connection::connect(&addr_str, &admin_kp, None).await.unwrap();
+    let mut conn2 = Connection::connect(&addr_str, &admin_kp, None).await.unwrap();
+
+    let (r1, r2) = tokio::join!(
+        conn1.append("sales", "{\"seq\": 1}"),
+        conn2.append("sales", "{\"seq\": 2}")
+    );
+    let a1 = r1.expect("concurrent append 1 should succeed");
+    let a2 = r2.expect("concurrent append 2 should succeed");
+    assert_ne!(a1.record_id, a2.record_id);
+}

@@ -3,6 +3,18 @@
 use crate::error::ProtoError;
 use crate::frame::{FrameType, RawFrame};
 
+fn to_u16(len: usize, field: &str) -> Result<u16, ProtoError> {
+    u16::try_from(len).map_err(|_| {
+        ProtoError::ProtocolViolation(format!("{} length {} exceeds u16::MAX", field, len))
+    })
+}
+
+fn to_u32(len: usize, field: &str) -> Result<u32, ProtoError> {
+    u32::try_from(len).map_err(|_| {
+        ProtoError::ProtocolViolation(format!("{} length {} exceeds u32::MAX", field, len))
+    })
+}
+
 /// `HELLO_REQ` (0x01) — Initial client greeting presenting public key and version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelloReqMsg {
@@ -26,7 +38,7 @@ impl HelloReqMsg {
 
     /// Decode from payload bytes.
     pub fn from_payload(payload: &[u8]) -> Result<Self, ProtoError> {
-        if payload.len() < 38 {
+        if payload.len() != 38 {
             return Err(ProtoError::IncompletePayload {
                 expected: 38,
                 actual: payload.len(),
@@ -70,7 +82,7 @@ impl ChallengeMsg {
 
     /// Decode from payload bytes.
     pub fn from_payload(payload: &[u8]) -> Result<Self, ProtoError> {
-        if payload.len() < 68 {
+        if payload.len() != 68 {
             return Err(ProtoError::IncompletePayload {
                 expected: 68,
                 actual: payload.len(),
@@ -113,7 +125,7 @@ impl AuthRespMsg {
 
     /// Decode from payload bytes.
     pub fn from_payload(payload: &[u8]) -> Result<Self, ProtoError> {
-        if payload.len() < 80 {
+        if payload.len() != 80 {
             return Err(ProtoError::IncompletePayload {
                 expected: 80,
                 actual: payload.len(),
@@ -145,10 +157,11 @@ impl AuthOkMsg {
     /// Encode into a `RawFrame`.
     pub fn to_frame(&self, stream_id: u32) -> Result<RawFrame, ProtoError> {
         let roles_bytes = self.roles_json.as_bytes();
+        let roles_len = to_u16(roles_bytes.len(), "roles_json")?;
         let mut payload = Vec::with_capacity(16 + 2 + 2 + roles_bytes.len());
         payload.extend_from_slice(&self.session_id);
         payload.extend_from_slice(&self.server_version.to_le_bytes());
-        payload.extend_from_slice(&(roles_bytes.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&roles_len.to_le_bytes());
         payload.extend_from_slice(roles_bytes);
         RawFrame::new(FrameType::AuthOk, 0, stream_id, payload)
     }
@@ -165,7 +178,7 @@ impl AuthOkMsg {
         session_id.copy_from_slice(&payload[0..16]);
         let server_version = u16::from_le_bytes([payload[16], payload[17]]);
         let roles_len = u16::from_le_bytes([payload[18], payload[19]]) as usize;
-        if payload.len() < 20 + roles_len {
+        if payload.len() != 20 + roles_len {
             return Err(ProtoError::IncompletePayload {
                 expected: 20 + roles_len,
                 actual: payload.len(),
@@ -193,9 +206,10 @@ impl AuthFailMsg {
     /// Encode into a `RawFrame`.
     pub fn to_frame(&self, stream_id: u32) -> Result<RawFrame, ProtoError> {
         let reason_bytes = self.reason.as_bytes();
+        let reason_len = to_u16(reason_bytes.len(), "reason")?;
         let mut payload = Vec::with_capacity(4 + reason_bytes.len());
         payload.extend_from_slice(&self.error_code.to_le_bytes());
-        payload.extend_from_slice(&(reason_bytes.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&reason_len.to_le_bytes());
         payload.extend_from_slice(reason_bytes);
         RawFrame::new(FrameType::AuthFail, 0, stream_id, payload)
     }
@@ -210,7 +224,7 @@ impl AuthFailMsg {
         }
         let error_code = u16::from_le_bytes([payload[0], payload[1]]);
         let reason_len = u16::from_le_bytes([payload[2], payload[3]]) as usize;
-        if payload.len() < 4 + reason_len {
+        if payload.len() != 4 + reason_len {
             return Err(ProtoError::IncompletePayload {
                 expected: 4 + reason_len,
                 actual: payload.len(),
@@ -232,8 +246,9 @@ impl QueryReqMsg {
     /// Encode into a `RawFrame`.
     pub fn to_frame(&self, stream_id: u32) -> Result<RawFrame, ProtoError> {
         let bytes = self.iql.as_bytes();
+        let bytes_len = to_u32(bytes.len(), "iql")?;
         let mut payload = Vec::with_capacity(4 + bytes.len());
-        payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&bytes_len.to_le_bytes());
         payload.extend_from_slice(bytes);
         RawFrame::new(FrameType::QueryReq, 0, stream_id, payload)
     }
@@ -247,7 +262,7 @@ impl QueryReqMsg {
             });
         }
         let len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-        if payload.len() < 4 + len {
+        if payload.len() != 4 + len {
             return Err(ProtoError::IncompletePayload {
                 expected: 4 + len,
                 actual: payload.len(),
@@ -269,10 +284,12 @@ impl RowHeaderMsg {
     /// Encode into a `RawFrame`.
     pub fn to_frame(&self, stream_id: u32) -> Result<RawFrame, ProtoError> {
         let mut payload = Vec::new();
-        payload.extend_from_slice(&(self.columns.len() as u16).to_le_bytes());
+        let cols_len = to_u16(self.columns.len(), "columns")?;
+        payload.extend_from_slice(&cols_len.to_le_bytes());
         for col in &self.columns {
             let col_bytes = col.as_bytes();
-            payload.extend_from_slice(&(col_bytes.len() as u16).to_le_bytes());
+            let col_len = to_u16(col_bytes.len(), "column_name")?;
+            payload.extend_from_slice(&col_len.to_le_bytes());
             payload.extend_from_slice(col_bytes);
         }
         RawFrame::new(FrameType::RowHeader, 0, stream_id, payload)
@@ -308,6 +325,12 @@ impl RowHeaderMsg {
             offset += col_len;
             columns.push(col_name);
         }
+        if payload.len() != offset {
+            return Err(ProtoError::IncompletePayload {
+                expected: offset,
+                actual: payload.len(),
+            });
+        }
         Ok(Self { columns })
     }
 }
@@ -325,9 +348,10 @@ impl RowDataMsg {
     /// Encode into a `RawFrame`.
     pub fn to_frame(&self, stream_id: u32) -> Result<RawFrame, ProtoError> {
         let data_bytes = self.data_json.as_bytes();
+        let data_len = to_u32(data_bytes.len(), "data_json")?;
         let mut payload = Vec::with_capacity(8 + 4 + data_bytes.len());
         payload.extend_from_slice(&self.row_id.to_le_bytes());
-        payload.extend_from_slice(&(data_bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&data_len.to_le_bytes());
         payload.extend_from_slice(data_bytes);
         RawFrame::new(FrameType::RowData, 0, stream_id, payload)
     }
@@ -346,7 +370,7 @@ impl RowDataMsg {
         ]);
         let data_len =
             u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]) as usize;
-        if payload.len() < 12 + data_len {
+        if payload.len() != 12 + data_len {
             return Err(ProtoError::IncompletePayload {
                 expected: 12 + data_len,
                 actual: payload.len(),
@@ -377,7 +401,7 @@ impl QueryCompleteMsg {
 
     /// Decode from payload bytes.
     pub fn from_payload(payload: &[u8]) -> Result<Self, ProtoError> {
-        if payload.len() < 16 {
+        if payload.len() != 16 {
             return Err(ProtoError::IncompletePayload {
                 expected: 16,
                 actual: payload.len(),
@@ -415,8 +439,9 @@ impl ReqCancelMsg {
     /// Encode into a `RawFrame`.
     pub fn to_frame(&self, stream_id: u32) -> Result<RawFrame, ProtoError> {
         let bytes = self.reason.as_bytes();
+        let len = to_u16(bytes.len(), "reason")?;
         let mut payload = Vec::with_capacity(2 + bytes.len());
-        payload.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&len.to_le_bytes());
         payload.extend_from_slice(bytes);
         RawFrame::new(FrameType::ReqCancel, 0, stream_id, payload)
     }
@@ -430,7 +455,7 @@ impl ReqCancelMsg {
             });
         }
         let len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-        if payload.len() < 2 + len {
+        if payload.len() != 2 + len {
             return Err(ProtoError::IncompletePayload {
                 expected: 2 + len,
                 actual: payload.len(),
@@ -455,10 +480,12 @@ impl AppendInitMsg {
     pub fn to_frame(&self, stream_id: u32) -> Result<RawFrame, ProtoError> {
         let table_bytes = self.table_name.as_bytes();
         let data_bytes = self.data_json.as_bytes();
+        let table_len = to_u16(table_bytes.len(), "table_name")?;
+        let data_len = to_u32(data_bytes.len(), "data_json")?;
         let mut payload = Vec::with_capacity(2 + table_bytes.len() + 4 + data_bytes.len());
-        payload.extend_from_slice(&(table_bytes.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&table_len.to_le_bytes());
         payload.extend_from_slice(table_bytes);
-        payload.extend_from_slice(&(data_bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&data_len.to_le_bytes());
         payload.extend_from_slice(data_bytes);
         RawFrame::new(FrameType::AppendInit, 0, stream_id, payload)
     }
@@ -490,7 +517,7 @@ impl AppendInitMsg {
         ]) as usize;
         offset += 4;
 
-        if payload.len() < offset + data_len {
+        if payload.len() != offset + data_len {
             return Err(ProtoError::IncompletePayload {
                 expected: offset + data_len,
                 actual: payload.len(),
@@ -533,7 +560,7 @@ impl AppendChallengeMsg {
 
     /// Decode from payload bytes.
     pub fn from_payload(payload: &[u8]) -> Result<Self, ProtoError> {
-        if payload.len() < 68 {
+        if payload.len() != 68 {
             return Err(ProtoError::IncompletePayload {
                 expected: 68,
                 actual: payload.len(),
@@ -595,7 +622,7 @@ impl AppendCommitMsg {
 
     /// Decode from payload bytes.
     pub fn from_payload(payload: &[u8]) -> Result<Self, ProtoError> {
-        if payload.len() < 80 {
+        if payload.len() != 80 {
             return Err(ProtoError::IncompletePayload {
                 expected: 80,
                 actual: payload.len(),
@@ -623,8 +650,9 @@ impl TreeHeadReqMsg {
     /// Encode into a `RawFrame`.
     pub fn to_frame(&self, stream_id: u32) -> Result<RawFrame, ProtoError> {
         let bytes = self.table_name.as_bytes();
+        let len = to_u16(bytes.len(), "table_name")?;
         let mut payload = Vec::with_capacity(2 + bytes.len());
-        payload.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&len.to_le_bytes());
         payload.extend_from_slice(bytes);
         RawFrame::new(FrameType::TreeHeadReq, 0, stream_id, payload)
     }
@@ -638,7 +666,7 @@ impl TreeHeadReqMsg {
             });
         }
         let len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-        if payload.len() < 2 + len {
+        if payload.len() != 2 + len {
             return Err(ProtoError::IncompletePayload {
                 expected: 2 + len,
                 actual: payload.len(),
@@ -669,7 +697,7 @@ impl TreeHeadRespMsg {
 
     /// Decode from payload bytes.
     pub fn from_payload(payload: &[u8]) -> Result<Self, ProtoError> {
-        if payload.len() < 40 {
+        if payload.len() != 40 {
             return Err(ProtoError::IncompletePayload {
                 expected: 40,
                 actual: payload.len(),
@@ -701,8 +729,9 @@ impl ProofReqMsg {
     /// Encode into a `RawFrame`.
     pub fn to_frame(&self, stream_id: u32) -> Result<RawFrame, ProtoError> {
         let table_bytes = self.table_name.as_bytes();
+        let table_len = to_u16(table_bytes.len(), "table_name")?;
         let mut payload = Vec::with_capacity(2 + table_bytes.len() + 8);
-        payload.extend_from_slice(&(table_bytes.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&table_len.to_le_bytes());
         payload.extend_from_slice(table_bytes);
         payload.extend_from_slice(&self.record_id.to_le_bytes());
         RawFrame::new(FrameType::ProofReq, 0, stream_id, payload)
@@ -718,7 +747,7 @@ impl ProofReqMsg {
         }
         let table_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
         let mut offset = 2;
-        if payload.len() < offset + table_len + 8 {
+        if payload.len() != offset + table_len + 8 {
             return Err(ProtoError::IncompletePayload {
                 expected: offset + table_len + 8,
                 actual: payload.len(),
@@ -758,10 +787,11 @@ pub struct ProofRespMsg {
 impl ProofRespMsg {
     /// Encode into a `RawFrame`.
     pub fn to_frame(&self, stream_id: u32) -> Result<RawFrame, ProtoError> {
+        let path_len = to_u16(self.audit_path.len(), "audit_path")?;
         let mut payload = Vec::with_capacity(16 + 2 + self.audit_path.len() * 32);
         payload.extend_from_slice(&self.record_id.to_le_bytes());
         payload.extend_from_slice(&self.tree_size.to_le_bytes());
-        payload.extend_from_slice(&(self.audit_path.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&path_len.to_le_bytes());
         for hash in &self.audit_path {
             payload.extend_from_slice(hash);
         }
@@ -792,7 +822,7 @@ impl ProofRespMsg {
         ]);
         let path_len = u16::from_le_bytes([payload[16], payload[17]]) as usize;
         let mut offset = 18;
-        if payload.len() < offset + path_len * 32 {
+        if payload.len() != offset + path_len * 32 {
             return Err(ProtoError::IncompletePayload {
                 expected: offset + path_len * 32,
                 actual: payload.len(),
@@ -833,7 +863,7 @@ impl HeartbeatPingMsg {
 
     /// Decode from payload bytes.
     pub fn from_payload(payload: &[u8]) -> Result<Self, ProtoError> {
-        if payload.len() < 8 {
+        if payload.len() != 8 {
             return Err(ProtoError::IncompletePayload {
                 expected: 8,
                 actual: payload.len(),
@@ -867,7 +897,7 @@ impl HeartbeatPongMsg {
 
     /// Decode from payload bytes.
     pub fn from_payload(payload: &[u8]) -> Result<Self, ProtoError> {
-        if payload.len() < 8 {
+        if payload.len() != 8 {
             return Err(ProtoError::IncompletePayload {
                 expected: 8,
                 actual: payload.len(),
@@ -962,5 +992,37 @@ mod tests {
         let frame = proof_resp.to_frame(2).unwrap();
         let decoded_proof = ProofRespMsg::from_payload(&frame.payload).unwrap();
         assert_eq!(proof_resp, decoded_proof);
+    }
+
+    #[test]
+    fn test_rejects_trailing_bytes_and_u16_overflow() {
+        let hello = HelloReqMsg {
+            client_pubkey: [1u8; 32],
+            client_version: 1,
+            capabilities: 0,
+        };
+        let mut payload = hello.to_frame(0).unwrap().payload;
+        payload.push(0xFF);
+        assert!(matches!(
+            HelloReqMsg::from_payload(&payload),
+            Err(ProtoError::IncompletePayload { .. })
+        ));
+
+        let ping = HeartbeatPingMsg { timestamp_us: 42 };
+        let mut ping_payload = ping.to_frame(0).unwrap().payload;
+        ping_payload.push(0x00);
+        assert!(matches!(
+            HeartbeatPingMsg::from_payload(&ping_payload),
+            Err(ProtoError::IncompletePayload { .. })
+        ));
+
+        let oversized = AuthFailMsg {
+            error_code: 1,
+            reason: "x".repeat(70_000),
+        };
+        assert!(matches!(
+            oversized.to_frame(0),
+            Err(ProtoError::ProtocolViolation(_))
+        ));
     }
 }

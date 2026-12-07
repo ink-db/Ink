@@ -41,11 +41,22 @@ fn main() -> Result<()> {
             let (store, _kp) = Store::init_with_admin(&args.dir, Some(admin_kp.clone()))
                 .with_context(|| format!("Failed to initialize database at {:?}", args.dir))?;
 
-            let key_dest = cmd.admin_out.unwrap_or_else(|| args.dir.join("admin.key"));
+            let key_dest = cmd.admin_out.unwrap_or_else(|| {
+                if cmd.passphrase.is_some() {
+                    args.dir.join("admin.inkkey")
+                } else {
+                    args.dir.join("admin.key")
+                }
+            });
             if cmd.admin_key.is_none() {
-                admin_kp
-                    .save_to_file(&key_dest)
-                    .with_context(|| format!("Failed to save admin key to {:?}", key_dest))?;
+                if let Some(ref pass) = cmd.passphrase {
+                    ink_client::save_encrypted_key(&key_dest, &admin_kp, pass)
+                        .map_err(|e| anyhow::anyhow!("Failed to save encrypted admin key: {}", e))?;
+                } else {
+                    admin_kp
+                        .save_to_file(&key_dest)
+                        .with_context(|| format!("Failed to save admin key to {:?}", key_dest))?;
+                }
             }
 
             println!("Initialized empty Ink database at {:?}", args.dir);
@@ -63,9 +74,14 @@ fn main() -> Result<()> {
             let pub_hex = keypair.public_key_hex();
 
             if let Some(out_path) = cmd.out {
-                keypair
-                    .save_to_file(&out_path)
-                    .with_context(|| format!("Failed to save keypair to {:?}", out_path))?;
+                if let Some(ref pass) = cmd.passphrase {
+                    ink_client::save_encrypted_key(&out_path, &keypair, pass)
+                        .map_err(|e| anyhow::anyhow!("Failed to save encrypted keypair: {}", e))?;
+                } else {
+                    keypair
+                        .save_to_file(&out_path)
+                        .with_context(|| format!("Failed to save keypair to {:?}", out_path))?;
+                }
                 println!("Generated new Ed25519 keypair:");
                 println!("  Private key saved to: {:?}", out_path);
                 println!("  Public key (author):  {}", pub_hex);
@@ -355,7 +371,7 @@ fn main() -> Result<()> {
                 .context("No query provided. Usage: ink query \"<IQL statement>\"")?;
 
             let caller_pub = keypair.as_ref().map(|k| k.public_key());
-            let result = query_authenticated(&mut store, &query_str, caller_pub.as_ref())
+            let result = query_authenticated(&mut store, &query_str, caller_pub.as_ref(), false)
                 .map_err(anyhow::Error::msg)
                 .context("Failed to execute query")?;
 
@@ -609,9 +625,20 @@ fn main() -> Result<()> {
         },
 
         Commands::Serve(cmd) => {
+            let tls_config = match (cmd.tls_cert.as_ref(), cmd.tls_key.as_ref()) {
+                (Some(cert), Some(key)) => Some(server::load_tls_config(cert, key)?),
+                (Some(_), None) | (None, Some(_)) => {
+                    anyhow::bail!("Both --tls-cert and --tls-key must be provided together");
+                }
+                (None, None) => None,
+            };
+
             let store = Store::open(&args.dir)
                 .with_context(|| format!("Failed to open database at {:?}", args.dir))?;
-            let daemon = server::TcpDaemon::new(store, cmd.bind, cmd.max_unauth_conns);
+            let mut daemon = server::TcpDaemon::new(store, cmd.bind, cmd.max_unauth_conns);
+            if let Some((acceptor, cert_hash)) = tls_config {
+                daemon = daemon.with_tls(acceptor, cert_hash);
+            }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()

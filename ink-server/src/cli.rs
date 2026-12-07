@@ -69,9 +69,13 @@ pub struct InitArgs {
     #[arg(long)]
     pub admin_key: Option<PathBuf>,
 
-    /// Path to save the generated Genesis Admin private key (defaults to <dir>/admin.key)
+    /// Path to save the generated Genesis Admin private key (defaults to <dir>/admin.inkkey or admin.key)
     #[arg(long)]
     pub admin_out: Option<PathBuf>,
+
+    /// Optional passphrase to encrypt the generated Genesis Admin key as .inkkey
+    #[arg(long)]
+    pub passphrase: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -152,9 +156,13 @@ pub struct AccessLogArgs {
 
 #[derive(Args, Debug)]
 pub struct KeygenArgs {
-    /// File path to save the private key hex (if omitted, prints to terminal)
+    /// File path to save the private key (if omitted, prints to terminal)
     #[arg(short, long)]
     pub out: Option<PathBuf>,
+
+    /// Passphrase to encrypt the key using the .inkkey Argon2id + ChaCha20-Poly1305 format
+    #[arg(short, long)]
+    pub passphrase: Option<String>,
 }
 
 #[derive(Args, Debug)]

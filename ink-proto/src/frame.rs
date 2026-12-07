@@ -272,7 +272,11 @@ impl RawFrame {
         stream_id: u32,
         payload: Vec<u8>,
     ) -> Result<Self, ProtoError> {
-        let header = FrameHeader::new(frame_type, flags, stream_id, payload.len() as u32)?;
+        let len = u32::try_from(payload.len()).map_err(|_| ProtoError::PayloadTooLarge {
+            length: u32::MAX,
+            max: MAX_PAYLOAD_SIZE,
+        })?;
+        let header = FrameHeader::new(frame_type, flags, stream_id, len)?;
         Ok(Self { header, payload })
     }
 

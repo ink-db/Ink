@@ -58,7 +58,7 @@ Each record follows the segment header or preceding frame. The fixed frame overh
 | `6` | 8 | Global record ID | Little-endian `u64` |
 | `14` | 8 | Timestamp | Little-endian `i64`, microseconds since Unix epoch |
 | `22` | 2 | Table name length | Little-endian `u16` |
-| `24` | `N` | Table name | UTF-8 |
+| `24` | `N` | Table name | ASCII `[a-zA-Z0-9_-]` (`1..=MAX_TABLE_NAME_SIZE` bytes) |
 | `24+N` | 2 | Author key length | Little-endian `u16`, value `32` |
 | `26+N` | 32 | Author public key | Ed25519 bytes |
 | `58+N` | 8 | Correction target | Little-endian `u64`; all bits set means none |

@@ -29,9 +29,9 @@ Ink is a tamper-evident append-only database. Cryptographic checks can reveal ch
 
 | Actor or event | Exposure | Existing protection or limit |
 |---|---|---|
-| Network observer | Can read and alter traffic on the current TCP transport | The current server and client use plain TCP; TLS configuration fields are not connected to the transport. Network confidentiality and server authentication are absent. |
-| Unauthenticated remote client | Can attempt protocol handshakes and malformed requests | Challenge-response authentication, handshake timeout, connection cap, frame bound, and source-IP rate tracking are present. |
-| Authorized writer | Can append within active writer grants | Signed append attribution and table-scoped checks associate records with a key. Expired append leases remain in the server's in-memory map until their tokens are submitted. |
+| Network observer | Can read and alter traffic when plain TCP is used | Optional TLS (`tokio-rustls`) via `--tls-cert`/`--tls-key` and `Connection::connect_tls` provides transport encryption and binds the leaf certificate BLAKE3 hash into `INK-AUTH-v1`. Plain TCP remains available only when TLS is not configured. |
+| Unauthenticated remote client | Can attempt protocol handshakes and malformed requests | Challenge-response authentication, 5s handshake timeout, 4 KiB pre-auth frame limit, bounded codec buffer reserve, unauthenticated connection cap, per-IP connection cap, and bounded source-IP rate tracking are present. |
+| Authorized writer | Can append within active writer grants | Signed append attribution, atomic sequential ID reservation, and table-scoped checks associate records with a key. Expired append leases are pruned periodically and bounded globally and per session; remote `SIGNED WITH` is rejected. |
 | Authorized reader or writer | Can query within access scopes | The query gate applies role checks. Access-control initialization is inferred from active admin grants, so expiry of the final active admin grant can disable query authorization checks. |
 | Database administrator with file access | Can inspect, alter, or delete database files | Payloads are plaintext at rest. Record hashes, signatures, and chains reveal many edits during verification, but total replacement or deletion without an external anchor is not detectable. |
 | Compromised server process | Can read data and issue operations available to process memory | Records written before compromise remain independently verifiable; keys accessible to the process can be misused. |

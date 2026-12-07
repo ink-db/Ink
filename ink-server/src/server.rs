@@ -13,12 +13,97 @@ use ink_proto::{
 use ink_query::query_authenticated;
 use rand_core::{OsRng, RngCore};
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::net::SocketAddr;
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::codec::Framed;
+
+/// Stream wrapper supporting both plain TCP and TLS-encrypted TCP connections.
+enum ServerStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for ServerStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ServerStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            ServerStream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ServerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            ServerStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            ServerStream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ServerStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            ServerStream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            ServerStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            ServerStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Load a PEM certificate chain and private key into a `TlsAcceptor`, returning the
+/// acceptor and the BLAKE3 hash of the leaf DER certificate.
+pub fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<(TlsAcceptor, [u8; 32])> {
+    let cert_file = std::fs::File::open(cert_path)
+        .with_context(|| format!("Failed to open TLS certificate {:?}", cert_path))?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut cert_reader)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .with_context(|| format!("Failed to parse TLS certificates from {:?}", cert_path))?;
+    if certs.is_empty() {
+        anyhow::bail!("No certificates found in {:?}", cert_path);
+    }
+    let cert_hash = *blake3::hash(certs[0].as_ref()).as_bytes();
+
+    let key_file = std::fs::File::open(key_path)
+        .with_context(|| format!("Failed to open TLS private key {:?}", key_path))?;
+    let mut key_reader = BufReader::new(key_file);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .with_context(|| format!("Failed to parse TLS private key from {:?}", key_path))?
+        .ok_or_else(|| anyhow::anyhow!("No private key found in {:?}", key_path))?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("Failed to configure TLS protocol versions")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("Failed to configure TLS server certificate and key")?;
+
+    Ok((TlsAcceptor::from(Arc::new(server_config)), cert_hash))
+}
 
 /// Active reservation lease for a remote two-step signed append.
 #[derive(Debug, Clone)]
@@ -86,25 +171,148 @@ impl IpTracker {
     }
 }
 
+const DEFAULT_MAX_AUTH_CONNS: usize = 1024;
+const DEFAULT_MAX_CONNS_PER_IP: usize = 32;
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_GLOBAL_LEASES: usize = 4096;
+const MAX_SESSION_LEASES: usize = 16;
+const MAX_RATE_LIMITER_IPS: usize = 65_536;
+const RATE_LIMITER_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+const DEFAULT_MAX_QUERY_ROWS: usize = 10_000;
+const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct LeaseStore {
+    leases: HashMap<[u8; 16], AppendLease>,
+    next_reserved_id: Option<u64>,
+    pending_table_hashes: HashMap<String, [u8; 32]>,
+}
+
+impl LeaseStore {
+    fn new() -> Self {
+        Self {
+            leases: HashMap::new(),
+            next_reserved_id: None,
+            pending_table_hashes: HashMap::new(),
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.leases.retain(|_, lease| now <= lease.expires_at);
+        if self.leases.is_empty() {
+            self.next_reserved_id = None;
+            self.pending_table_hashes.clear();
+        }
+    }
+}
+
+fn sanitize_log(input: &str) -> String {
+    input
+        .chars()
+        .take(256)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn prune_rate_limiter(
+    limiter: &mut HashMap<std::net::IpAddr, IpTracker>,
+    now: Instant,
+    max_entries: usize,
+) {
+    limiter.retain(|_, tracker| {
+        let blocked = tracker.blocked_until.is_some_and(|until| now < until);
+        blocked || now.duration_since(tracker.last_attempt) < RATE_LIMITER_IDLE_TTL
+    });
+    if limiter.len() >= max_entries {
+        if let Some(oldest_ip) = limiter
+            .iter()
+            .min_by_key(|(_, t)| t.last_attempt)
+            .map(|(ip, _)| *ip)
+        {
+            limiter.remove(&oldest_ip);
+        }
+    }
+}
+
+struct IpConnGuard {
+    ip: std::net::IpAddr,
+    counts: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
+}
+
+impl Drop for IpConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.counts.try_lock() {
+            if let Some(cnt) = map.get_mut(&self.ip) {
+                if *cnt <= 1 {
+                    map.remove(&self.ip);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
+
 /// Ink TCP server daemon instance.
 pub struct TcpDaemon {
-    store: Arc<Mutex<Store>>,
-    leases: Arc<Mutex<HashMap<[u8; 16], AppendLease>>>,
+    store: Arc<RwLock<Store>>,
+    leases: Arc<Mutex<LeaseStore>>,
+    commit_notify: Arc<Notify>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
+    ip_conns: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
     bind_addr: String,
     max_unauth_conns: usize,
+    max_auth_conns: usize,
+    max_conns_per_ip: usize,
+    idle_timeout: Duration,
+    max_query_rows: usize,
+    query_timeout: Duration,
+    tls: Option<(TlsAcceptor, [u8; 32])>,
 }
 
 impl TcpDaemon {
     /// Construct a new TCP daemon bound to `bind_addr`.
     pub fn new(store: Store, bind_addr: String, max_unauth_conns: usize) -> Self {
         Self {
-            store: Arc::new(Mutex::new(store)),
-            leases: Arc::new(Mutex::new(HashMap::new())),
+            store: Arc::new(RwLock::new(store)),
+            leases: Arc::new(Mutex::new(LeaseStore::new())),
+            commit_notify: Arc::new(Notify::new()),
             rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+            ip_conns: Arc::new(Mutex::new(HashMap::new())),
             bind_addr,
             max_unauth_conns,
+            max_auth_conns: DEFAULT_MAX_AUTH_CONNS,
+            max_conns_per_ip: DEFAULT_MAX_CONNS_PER_IP,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            max_query_rows: DEFAULT_MAX_QUERY_ROWS,
+            query_timeout: DEFAULT_QUERY_TIMEOUT,
+            tls: None,
         }
+    }
+
+    /// Configure maximum rows returned and execution timeout per remote query.
+    pub fn with_query_limits(mut self, max_query_rows: usize, query_timeout: Duration) -> Self {
+        self.max_query_rows = max_query_rows;
+        self.query_timeout = query_timeout;
+        self
+    }
+
+    /// Configure authenticated connection, per-IP connection, and idle timeout limits.
+    pub fn with_limits(
+        mut self,
+        max_auth_conns: usize,
+        max_conns_per_ip: usize,
+        idle_timeout: Duration,
+    ) -> Self {
+        self.max_auth_conns = max_auth_conns;
+        self.max_conns_per_ip = max_conns_per_ip;
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    /// Enable TLS encryption on this daemon using the given acceptor and leaf certificate hash.
+    pub fn with_tls(mut self, acceptor: TlsAcceptor, cert_hash: [u8; 32]) -> Self {
+        self.tls = Some((acceptor, cert_hash));
+        self
     }
 
     /// Bind to address, spawn the accept loop in a background task, and return the local `SocketAddr` and handle.
@@ -113,27 +321,63 @@ impl TcpDaemon {
         bind_addr: &str,
         max_unauth_conns: usize,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)> {
-        let listener = TcpListener::bind(bind_addr)
+        Self::start_with_tls(store, bind_addr, max_unauth_conns, None).await
+    }
+
+    /// Bind to address with optional TLS, spawn the accept loop, and return the local `SocketAddr` and handle.
+    pub async fn start_with_tls(
+        store: Store,
+        bind_addr: &str,
+        max_unauth_conns: usize,
+        tls: Option<(TlsAcceptor, [u8; 32])>,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)> {
+        let mut daemon = Self::new(store, bind_addr.to_string(), max_unauth_conns);
+        if let Some((acceptor, cert_hash)) = tls {
+            daemon = daemon.with_tls(acceptor, cert_hash);
+        }
+        daemon.start_configured().await
+    }
+
+    /// Bind this configured daemon and spawn its accept loop in a background task.
+    pub async fn start_configured(
+        self,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<()>>)> {
+        let listener = TcpListener::bind(&self.bind_addr)
             .await
-            .with_context(|| format!("Failed to bind TCP listener to {}", bind_addr))?;
+            .with_context(|| format!("Failed to bind TCP listener to {}", self.bind_addr))?;
         let local_addr = listener.local_addr()?;
-
-        let daemon = Arc::new(Self {
-            store: Arc::new(Mutex::new(store)),
-            leases: Arc::new(Mutex::new(HashMap::new())),
-            rate_limiter: Arc::new(Mutex::new(HashMap::new())),
-            bind_addr: bind_addr.to_string(),
-            max_unauth_conns,
-        });
-
+        let daemon = Arc::new(self);
         let handle = tokio::spawn(async move { daemon.run_with_listener(listener).await });
-
         Ok((local_addr, handle))
     }
 
     /// Run the server accept loop using a pre-bound listener.
     pub async fn run_with_listener(&self, listener: TcpListener) -> Result<()> {
         let unauth_sem = Arc::new(Semaphore::new(self.max_unauth_conns));
+        let auth_sem = Arc::new(Semaphore::new(self.max_auth_conns));
+
+        let leases_cleanup = self.leases.clone();
+        let notify_cleanup = self.commit_notify.clone();
+        let limiter_cleanup = self.rate_limiter.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                let now = Instant::now();
+                let mut guard = leases_cleanup.lock().await;
+                let prev_len = guard.leases.len();
+                guard.prune_expired(now);
+                if guard.leases.len() < prev_len {
+                    notify_cleanup.notify_waiters();
+                }
+                drop(guard);
+                prune_rate_limiter(
+                    &mut *limiter_cleanup.lock().await,
+                    now,
+                    MAX_RATE_LIMITER_IPS,
+                );
+            }
+        });
 
         loop {
             let (stream, peer_addr) = match listener.accept().await {
@@ -145,6 +389,20 @@ impl TcpDaemon {
             };
             let _ = stream.set_nodelay(true);
 
+            let ip_guard = {
+                let mut counts = self.ip_conns.lock().await;
+                let entry = counts.entry(peer_addr.ip()).or_insert(0);
+                if *entry >= self.max_conns_per_ip {
+                    drop(stream);
+                    continue;
+                }
+                *entry += 1;
+                IpConnGuard {
+                    ip: peer_addr.ip(),
+                    counts: self.ip_conns.clone(),
+                }
+            };
+
             let permit = match unauth_sem.clone().try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
@@ -152,6 +410,7 @@ impl TcpDaemon {
                         "Max concurrent unauthenticated connections reached; dropping {}",
                         peer_addr
                     );
+                    drop(ip_guard);
                     drop(stream);
                     continue;
                 }
@@ -159,20 +418,33 @@ impl TcpDaemon {
 
             let store_clone = self.store.clone();
             let leases_clone = self.leases.clone();
+            let commit_notify_clone = self.commit_notify.clone();
             let rate_limiter_clone = self.rate_limiter.clone();
+            let auth_sem_clone = auth_sem.clone();
+            let idle_timeout = self.idle_timeout;
+            let max_query_rows = self.max_query_rows;
+            let query_timeout = self.query_timeout;
+            let tls_clone = self.tls.clone();
 
             tokio::spawn(async move {
-                let _permit = permit;
+                let _ip_guard = ip_guard;
                 if let Err(e) = handle_client(
                     stream,
                     peer_addr,
                     store_clone,
                     leases_clone,
+                    commit_notify_clone,
                     rate_limiter_clone,
+                    permit,
+                    auth_sem_clone,
+                    idle_timeout,
+                    max_query_rows,
+                    query_timeout,
+                    tls_clone,
                 )
                 .await
                 {
-                    eprintln!("Session [{}] error: {}", peer_addr, e);
+                    eprintln!("Session [{}] error: {}", peer_addr, sanitize_log(&e.to_string()));
                 }
             });
         }
@@ -186,6 +458,7 @@ impl TcpDaemon {
 
         println!("Ink TCP server listening on {}", self.bind_addr);
         println!("  Wire Protocol:  IWP/1.0");
+        println!("  TLS:            {}", if self.tls.is_some() { "enabled" } else { "disabled" });
         println!("  Max Unauth:     {}", self.max_unauth_conns);
 
         self.run_with_listener(listener).await
@@ -195,13 +468,24 @@ impl TcpDaemon {
 async fn handle_client(
     stream: TcpStream,
     peer_addr: SocketAddr,
-    store: Arc<Mutex<Store>>,
-    leases: Arc<Mutex<HashMap<[u8; 16], AppendLease>>>,
+    store: Arc<RwLock<Store>>,
+    leases: Arc<Mutex<LeaseStore>>,
+    commit_notify: Arc<Notify>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
+    unauth_permit: tokio::sync::OwnedSemaphorePermit,
+    auth_sem: Arc<Semaphore>,
+    idle_timeout: Duration,
+    max_query_rows: usize,
+    query_timeout: Duration,
+    tls: Option<(TlsAcceptor, [u8; 32])>,
 ) -> Result<()> {
     // Check IP rate limits
     {
         let mut limiter = rate_limiter.lock().await;
+        let now = Instant::now();
+        if !limiter.contains_key(&peer_addr.ip()) && limiter.len() >= MAX_RATE_LIMITER_IPS {
+            prune_rate_limiter(&mut limiter, now, MAX_RATE_LIMITER_IPS);
+        }
         let tracker = limiter.entry(peer_addr.ip()).or_insert_with(IpTracker::new);
         if let Err(code) = tracker.check_allowed() {
             let mut framed = Framed::new(stream, FrameCodec::new());
@@ -214,12 +498,32 @@ async fn handle_client(
         }
     }
 
-    let mut framed = Framed::new(stream, FrameCodec::new());
+    let (client_stream, server_cert_hash) = match tls {
+        Some((acceptor, cert_hash)) => {
+            let tls_stream = tokio::time::timeout(
+                Duration::from_millis(5000),
+                acceptor.accept(stream),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("TLS handshake timed out"))?
+            .context("TLS handshake failed")?;
+            (ServerStream::Tls(Box::new(tls_stream)), cert_hash)
+        }
+        None => (ServerStream::Plain(stream), [0u8; 32]),
+    };
+
+    let mut framed = Framed::new(client_stream, FrameCodec::with_max_payload(4096));
 
     // Step 1: Handshake within 5,000 ms timeout
     let handshake_res = tokio::time::timeout(
         Duration::from_millis(5000),
-        perform_handshake(&mut framed, peer_addr, store.clone(), rate_limiter.clone()),
+        perform_handshake(
+            &mut framed,
+            peer_addr,
+            store.clone(),
+            rate_limiter.clone(),
+            server_cert_hash,
+        ),
     )
     .await;
 
@@ -243,9 +547,29 @@ async fn handle_client(
         }
     };
 
-    // Client authenticated! Process request stream.
-    while let Some(frame_res) = framed.next().await {
-        let frame = frame_res?;
+    framed.codec_mut().max_payload_size = ink_proto::MAX_PAYLOAD_SIZE;
+    drop(unauth_permit);
+
+    let _auth_permit = match auth_sem.try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            let fail = AuthFailMsg {
+                error_code: ErrorCode::RateLimited.as_u16(),
+                reason: "Max concurrent authenticated connections reached".into(),
+            };
+            let _ = framed.send(fail.to_frame(0)?).await;
+            return Ok(());
+        }
+    };
+
+    let mut session_leases: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
+
+    loop {
+        let frame = match tokio::time::timeout(idle_timeout, framed.next()).await {
+            Ok(Some(frame_res)) => frame_res?,
+            Ok(None) => break,
+            Err(_) => break,
+        };
         let stream_id = frame.header.stream_id;
 
         match frame.header.frame_type {
@@ -264,14 +588,38 @@ async fn handle_client(
             FrameType::QueryReq => {
                 let query_msg = QueryReqMsg::from_payload(&frame.payload)?;
                 let start = Instant::now();
-                let query_outcome = {
-                    let mut st = store.lock().await;
-                    query_authenticated(&mut st, &query_msg.iql, Some(&client_pubkey))
+                let store_for_query = store.clone();
+                let iql = query_msg.iql;
+                let query_outcome = tokio::time::timeout(
+                    query_timeout,
+                    tokio::task::spawn_blocking(move || {
+                        let mut st = store_for_query.blocking_write();
+                        query_authenticated(&mut st, &iql, Some(&client_pubkey), true)
+                    }),
+                )
+                .await;
+
+                let query_outcome = match query_outcome {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(join_err)) => Err(format!("Query worker failed: {}", join_err)),
+                    Err(_) => Err("Query execution timed out".to_string()),
                 };
+
                 match query_outcome {
                     Ok(query_res) => {
                         let exec_us = start.elapsed().as_micros() as u64;
                         let (columns, rows) = query_result_to_rows(query_res);
+                        if rows.len() > max_query_rows {
+                            let fail = AuthFailMsg {
+                                error_code: ErrorCode::QueryExecFailed.as_u16(),
+                                reason: format!(
+                                    "Query result exceeds maximum row limit ({})",
+                                    max_query_rows
+                                ),
+                            };
+                            framed.send(fail.to_frame(stream_id)?).await?;
+                            continue;
+                        }
                         let rows_len = rows.len() as u64;
 
                         // Batch header, rows, and completion into a single TCP flush
@@ -295,15 +643,20 @@ async fn handle_client(
                     }
                     Err(e) => {
                         let err_str = e.to_string();
-                        let error_code = if err_str.contains("Access denied") {
-                            ErrorCode::AccessDenied.as_u16()
+                        eprintln!(
+                            "Session [{}] query error: {}",
+                            peer_addr,
+                            sanitize_log(&err_str)
+                        );
+                        let (error_code, reason) = if err_str.contains("Access denied") {
+                            (ErrorCode::AccessDenied.as_u16(), "Access denied".to_string())
                         } else {
-                            ErrorCode::QueryExecFailed.as_u16()
+                            (
+                                ErrorCode::QueryExecFailed.as_u16(),
+                                "Query execution failed".to_string(),
+                            )
                         };
-                        let fail = AuthFailMsg {
-                            error_code,
-                            reason: err_str,
-                        };
+                        let fail = AuthFailMsg { error_code, reason };
                         framed.send(fail.to_frame(stream_id)?).await?;
                     }
                 }
@@ -312,7 +665,7 @@ async fn handle_client(
             FrameType::AppendInit => {
                 let init = AppendInitMsg::from_payload(&frame.payload)?;
 
-                let st = store.lock().await;
+                let st = store.read().await;
                 let now = now_micros();
 
                 // Enforce writer permissions on table
@@ -322,10 +675,7 @@ async fn handle_client(
                     drop(st);
                     let fail = AuthFailMsg {
                         error_code: ErrorCode::AccessDenied.as_u16(),
-                        reason: format!(
-                            "Access denied: insufficient permissions to write to '{}'",
-                            init.table_name
-                        ),
+                        reason: "Access denied".into(),
                     };
                     framed.send(fail.to_frame(stream_id)?).await?;
                     continue;
@@ -335,16 +685,45 @@ async fn handle_client(
                 let json_data = init.data_json.as_bytes();
                 if let Err(e) = serde_json::from_slice::<serde_json::Value>(json_data) {
                     drop(st);
+                    eprintln!(
+                        "Session [{}] invalid JSON payload: {}",
+                        peer_addr,
+                        sanitize_log(&e.to_string())
+                    );
                     let fail = AuthFailMsg {
                         error_code: ErrorCode::PayloadValidationError.as_u16(),
-                        reason: format!("Invalid JSON payload: {}", e),
+                        reason: "Invalid JSON payload".into(),
                     };
                     framed.send(fail.to_frame(stream_id)?).await?;
                     continue;
                 }
 
-                let next_id = st.next_global_id();
-                let prev_hash = st.last_hash_for_table(&init.table_name);
+                let mut leases_guard = leases.lock().await;
+                let now_inst = Instant::now();
+                leases_guard.prune_expired(now_inst);
+                session_leases.retain(|tok| leases_guard.leases.contains_key(tok));
+
+                if session_leases.len() >= MAX_SESSION_LEASES
+                    || leases_guard.leases.len() >= MAX_GLOBAL_LEASES
+                {
+                    drop(leases_guard);
+                    drop(st);
+                    let fail = AuthFailMsg {
+                        error_code: ErrorCode::RateLimited.as_u16(),
+                        reason: "Too many active append leases".into(),
+                    };
+                    framed.send(fail.to_frame(stream_id)?).await?;
+                    continue;
+                }
+
+                let next_id = leases_guard
+                    .next_reserved_id
+                    .unwrap_or_else(|| st.next_global_id());
+                let prev_hash = leases_guard
+                    .pending_table_hashes
+                    .get(&init.table_name)
+                    .copied()
+                    .unwrap_or_else(|| st.last_hash_for_table(&init.table_name));
                 let canonical_record_hash = compute_record_hash(
                     next_id,
                     now,
@@ -361,16 +740,22 @@ async fn handle_client(
 
                 let lease = AppendLease {
                     _lease_token: lease_token,
-                    table_name: init.table_name,
+                    table_name: init.table_name.clone(),
                     author: client_pubkey,
                     record_id: next_id,
                     timestamp_us: now,
                     _canonical_record_hash: canonical_record_hash,
                     data: json_data.to_vec(),
-                    expires_at: Instant::now() + Duration::from_millis(2000),
+                    expires_at: now_inst + Duration::from_millis(2000),
                 };
 
-                leases.lock().await.insert(lease_token, lease);
+                leases_guard.next_reserved_id = Some(next_id + 1);
+                leases_guard
+                    .pending_table_hashes
+                    .insert(init.table_name, canonical_record_hash);
+                leases_guard.leases.insert(lease_token, lease);
+                session_leases.insert(lease_token);
+                drop(leases_guard);
                 drop(st);
 
                 let chal = AppendChallengeMsg {
@@ -386,10 +771,20 @@ async fn handle_client(
             FrameType::AppendCommit => {
                 let commit = AppendCommitMsg::from_payload(&frame.payload)?;
 
-                let lease = leases.lock().await.remove(&commit.lease_token);
+                let lease = {
+                    let mut guard = leases.lock().await;
+                    let removed = guard.leases.remove(&commit.lease_token);
+                    if guard.leases.is_empty() {
+                        guard.next_reserved_id = None;
+                        guard.pending_table_hashes.clear();
+                    }
+                    removed
+                };
+                session_leases.remove(&commit.lease_token);
                 let lease = match lease {
                     Some(l) => {
                         if Instant::now() > l.expires_at {
+                            commit_notify.notify_waiters();
                             let fail = AuthFailMsg {
                                 error_code: ErrorCode::LeaseExpired.as_u16(),
                                 reason: "Append lease expired".into(),
@@ -409,15 +804,30 @@ async fn handle_client(
                     }
                 };
 
-                let mut st = store.lock().await;
-                match st.append_signed_with_signature(
+                loop {
+                    let next_id = store.read().await.next_global_id();
+                    if next_id >= lease.record_id {
+                        break;
+                    }
+                    let remaining = lease.expires_at.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(remaining, commit_notify.notified()).await;
+                }
+
+                let mut st = store.write().await;
+                let commit_res = st.append_signed_with_signature(
                     &lease.table_name,
                     &lease.data,
                     lease.author,
                     commit.signature,
                     lease.record_id,
                     lease.timestamp_us,
-                ) {
+                );
+                drop(st);
+                commit_notify.notify_waiters();
+                match commit_res {
                     Ok(rec) => {
                         let conf_row = RowDataMsg {
                             row_id: rec.id,
@@ -440,9 +850,14 @@ async fn handle_client(
                             .await?;
                     }
                     Err(e) => {
+                        eprintln!(
+                            "Session [{}] commit failed: {}",
+                            peer_addr,
+                            sanitize_log(&e.to_string())
+                        );
                         let fail = AuthFailMsg {
                             error_code: ErrorCode::InvalidSignature.as_u16(),
-                            reason: format!("Failed to commit record: {}", e),
+                            reason: "Failed to commit record".into(),
                         };
                         framed.send(fail.to_frame(stream_id)?).await?;
                     }
@@ -450,7 +865,17 @@ async fn handle_client(
             }
 
             FrameType::TreeHeadReq => {
-                let st = store.lock().await;
+                let tree_req = ink_proto::TreeHeadReqMsg::from_payload(&frame.payload)?;
+                let st = store.read().await;
+                if !st.is_authorized(&client_pubkey, Role::Reader, &tree_req.table_name) {
+                    drop(st);
+                    let fail = AuthFailMsg {
+                        error_code: ErrorCode::AccessDenied.as_u16(),
+                        reason: "Access denied".into(),
+                    };
+                    framed.send(fail.to_frame(stream_id)?).await?;
+                    continue;
+                }
                 let (tree_size, root_hash) = st.tree_head_info();
                 drop(st);
                 let resp = TreeHeadRespMsg {
@@ -462,7 +887,32 @@ async fn handle_client(
 
             FrameType::ProofReq => {
                 let proof_req = ink_proto::ProofReqMsg::from_payload(&frame.payload)?;
-                let st = store.lock().await;
+                let st = store.read().await;
+                if !st.is_authorized(&client_pubkey, Role::Reader, &proof_req.table_name) {
+                    drop(st);
+                    let fail = AuthFailMsg {
+                        error_code: ErrorCode::AccessDenied.as_u16(),
+                        reason: "Access denied".into(),
+                    };
+                    framed.send(fail.to_frame(stream_id)?).await?;
+                    continue;
+                }
+                let belongs_to_table = if proof_req.table_name == "*" {
+                    st.get_record(proof_req.record_id).is_ok()
+                } else {
+                    st.get_record(proof_req.record_id)
+                        .map(|rec| rec.table == proof_req.table_name)
+                        .unwrap_or(false)
+                };
+                if !belongs_to_table {
+                    drop(st);
+                    let fail = AuthFailMsg {
+                        error_code: ErrorCode::AccessDenied.as_u16(),
+                        reason: "Access denied".into(),
+                    };
+                    framed.send(fail.to_frame(stream_id)?).await?;
+                    continue;
+                }
                 match st.get_inclusion_proof(proof_req.record_id) {
                     Ok(proof) => {
                         let audit_path_bytes: Vec<[u8; 32]> = proof
@@ -482,9 +932,14 @@ async fn handle_client(
                         framed.send(resp.to_frame(stream_id)?).await?;
                     }
                     Err(e) => {
+                        eprintln!(
+                            "Session [{}] proof generation failed: {}",
+                            peer_addr,
+                            sanitize_log(&e.to_string())
+                        );
                         let fail = AuthFailMsg {
                             error_code: ErrorCode::QueryExecFailed.as_u16(),
-                            reason: format!("Proof generation failed: {}", e),
+                            reason: "Proof generation failed".into(),
                         };
                         framed.send(fail.to_frame(stream_id)?).await?;
                     }
@@ -501,10 +956,11 @@ async fn handle_client(
 }
 
 async fn perform_handshake(
-    framed: &mut Framed<TcpStream, FrameCodec>,
+    framed: &mut Framed<ServerStream, FrameCodec>,
     peer_addr: SocketAddr,
-    store: Arc<Mutex<Store>>,
+    store: Arc<RwLock<Store>>,
     rate_limiter: Arc<Mutex<HashMap<std::net::IpAddr, IpTracker>>>,
+    server_cert_hash: [u8; 32],
 ) -> Result<[u8; 32]> {
     // Step 1: Read HELLO_REQ
     let frame = framed
@@ -526,7 +982,7 @@ async fn perform_handshake(
     OsRng.fill_bytes(&mut session_id);
 
     let (database_id_bytes, is_registered, roles) = {
-        let st = store.lock().await;
+        let st = store.read().await;
         let db_id_str = st.database_id();
         let db_uuid = uuid::Uuid::parse_str(db_id_str).unwrap_or_else(|_| uuid::Uuid::nil());
         let db_bytes = *db_uuid.as_bytes();
@@ -574,7 +1030,7 @@ async fn perform_handshake(
     }
 
     // Verify signature over canonical challenge digest
-    let digest = compute_auth_digest(&database_id_bytes, &nonce, &session_id, &[0u8; 32]);
+    let digest = compute_auth_digest(&database_id_bytes, &nonce, &session_id, &server_cert_hash);
     let vk = VerifyingKey::from_bytes(&client_pubkey);
 
     let mut sig_valid = false;
@@ -693,5 +1149,85 @@ fn query_result_to_rows(qr: ink_query::QueryResult) -> (Vec<String>, Vec<serde_j
             })];
             (cols, rows)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn test_prune_expired_leases() {
+        let now = Instant::now();
+        let mut lease_store = LeaseStore::new();
+        lease_store.leases.insert(
+            [1u8; 16],
+            AppendLease {
+                _lease_token: [1u8; 16],
+                table_name: "sales".into(),
+                author: [0u8; 32],
+                record_id: 1,
+                timestamp_us: 100,
+                _canonical_record_hash: [0u8; 32],
+                data: vec![1, 2, 3],
+                expires_at: now - Duration::from_millis(10),
+            },
+        );
+        lease_store.leases.insert(
+            [2u8; 16],
+            AppendLease {
+                _lease_token: [2u8; 16],
+                table_name: "sales".into(),
+                author: [0u8; 32],
+                record_id: 2,
+                timestamp_us: 200,
+                _canonical_record_hash: [0u8; 32],
+                data: vec![4, 5, 6],
+                expires_at: now + Duration::from_secs(2),
+            },
+        );
+
+        lease_store.prune_expired(now);
+        assert_eq!(lease_store.leases.len(), 1);
+        assert!(lease_store.leases.contains_key(&[2u8; 16]));
+    }
+
+    #[test]
+    fn test_prune_rate_limiter_evicts_inactive_and_caps_size() {
+        let now = Instant::now();
+        let mut limiter = HashMap::new();
+
+        let stale_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let mut stale_tracker = IpTracker::new();
+        stale_tracker.last_attempt = now - RATE_LIMITER_IDLE_TTL - Duration::from_secs(1);
+        limiter.insert(stale_ip, stale_tracker);
+
+        let active_ip_1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let mut active_1 = IpTracker::new();
+        active_1.last_attempt = now - Duration::from_secs(10);
+        limiter.insert(active_ip_1, active_1);
+
+        let active_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+        let mut active_2 = IpTracker::new();
+        active_2.last_attempt = now - Duration::from_secs(2);
+        limiter.insert(active_ip_2, active_2);
+
+        prune_rate_limiter(&mut limiter, now, 2);
+        assert!(!limiter.contains_key(&stale_ip));
+        assert_eq!(limiter.len(), 1);
+        assert!(limiter.contains_key(&active_ip_2));
+    }
+
+    #[test]
+    fn test_sanitize_log_strips_control_chars_and_truncates() {
+        let dirty = "bad\ninput\r\x1b[31mred";
+        let clean = sanitize_log(dirty);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\x1b'));
+
+        let long = "a".repeat(500);
+        assert_eq!(sanitize_log(&long).len(), 256);
     }
 }

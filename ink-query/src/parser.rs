@@ -3,14 +3,21 @@
 use crate::ast::*;
 use crate::lexer::{Lexer, Token};
 
+const MAX_FILTER_DEPTH: usize = 64;
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    filter_depth: usize,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            filter_depth: 0,
+        }
     }
 
     pub fn parse_str(input: &str) -> Result<Statement, String> {
@@ -373,14 +380,29 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<FilterExpr, String> {
         if self.peek() == &Token::Not {
+            if self.filter_depth >= MAX_FILTER_DEPTH {
+                return Err(format!(
+                    "Filter expression exceeds maximum nesting depth ({MAX_FILTER_DEPTH})"
+                ));
+            }
             self.advance();
-            let expr = self.parse_unary()?;
-            return Ok(FilterExpr::Not(Box::new(expr)));
+            self.filter_depth += 1;
+            let res = self.parse_unary();
+            self.filter_depth -= 1;
+            return Ok(FilterExpr::Not(Box::new(res?)));
         }
 
         if self.peek() == &Token::OpenParen {
+            if self.filter_depth >= MAX_FILTER_DEPTH {
+                return Err(format!(
+                    "Filter expression exceeds maximum nesting depth ({MAX_FILTER_DEPTH})"
+                ));
+            }
             self.advance();
-            let expr = self.parse_filter()?;
+            self.filter_depth += 1;
+            let res = self.parse_filter();
+            self.filter_depth -= 1;
+            let expr = res?;
             self.expect(Token::CloseParen)?;
             return Ok(expr);
         }
@@ -597,5 +619,14 @@ mod tests {
     fn test_prohibited_delete() {
         let err = Parser::parse_str("DELETE FROM sales WHERE id = 1").unwrap_err();
         assert!(err.contains("DELETE is not supported"));
+    }
+
+    #[test]
+    fn test_filter_recursion_depth_limit() {
+        let open = "(".repeat(70);
+        let close = ")".repeat(70);
+        let q = format!("READ FROM sales WHERE {open}amount > 1{close}");
+        let err = Parser::parse_str(&q).unwrap_err();
+        assert!(err.contains("maximum nesting depth"));
     }
 }

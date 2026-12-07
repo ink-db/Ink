@@ -92,6 +92,10 @@ pub enum InkError {
     #[error("Table name must not be empty")]
     EmptyTableName,
 
+    /// The table name contains disallowed characters.
+    #[error("Invalid table name '{0}': only ASCII alphanumeric, '_' and '-' are allowed")]
+    InvalidTableName(String),
+
     // Database / store errors
     /// A database already exists at the given path.
     #[error("A database already exists at '{0}'")]
