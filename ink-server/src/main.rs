@@ -632,6 +632,7 @@ fn main() -> Result<()> {
                 }
                 (None, None) => None,
             };
+            cli::validate_serve_transport(&cmd.bind, tls_config.is_some(), cmd.insecure_plaintext)?;
 
             let store = Store::open(&args.dir)
                 .with_context(|| format!("Failed to open database at {:?}", args.dir))?;
@@ -653,8 +654,14 @@ fn main() -> Result<()> {
                 .enable_all()
                 .build()
                 .context("Failed to build Tokio runtime")?;
-            rt.block_on(ink_client::run_shell(&cmd.host, &keypair, None))
-                .map_err(|e| anyhow::anyhow!("Shell error: {}", e))?;
+            rt.block_on(ink_client::run_shell(
+                &cmd.host,
+                &keypair,
+                None,
+                cmd.tls,
+                cmd.tls_ca.as_deref(),
+            ))
+            .map_err(|e| anyhow::anyhow!("Shell error: {}", e))?;
         }
     }
 

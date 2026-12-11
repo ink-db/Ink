@@ -1,4 +1,4 @@
-//! TCP Server Daemon for Ink Wire Protocol (IWP/1.0).
+//! TCP Server Daemon for Ink Wire Protocol (IWP/2.0).
 
 use anyhow::{Context, Result};
 use ed25519_dalek::{Verifier, VerifyingKey};
@@ -457,7 +457,7 @@ impl TcpDaemon {
             .with_context(|| format!("Failed to bind TCP listener to {}", self.bind_addr))?;
 
         println!("Ink TCP server listening on {}", self.bind_addr);
-        println!("  Wire Protocol:  IWP/1.0");
+        println!("  Wire Protocol:  IWP/2.0");
         println!("  TLS:            {}", if self.tls.is_some() { "enabled" } else { "disabled" });
         println!("  Max Unauth:     {}", self.max_unauth_conns);
 

@@ -56,7 +56,7 @@ pub enum Commands {
     #[command(subcommand)]
     Access(AccessCommands),
 
-    /// Start the Ink TCP database server daemon (IWP/1.0)
+    /// Start the Ink TCP database server daemon (IWP/2.0)
     Serve(ServeArgs),
 
     /// Connect to a remote Ink database server via interactive shell
@@ -264,7 +264,7 @@ pub struct QueryArgs {
 #[derive(Args, Debug)]
 pub struct ServeArgs {
     /// Network address to bind the TCP daemon to
-    #[arg(short, long, default_value = "0.0.0.0:7777")]
+    #[arg(short, long, default_value = "127.0.0.1:7777")]
     pub bind: String,
 
     /// Optional path to TLS server certificate (PEM format)
@@ -275,9 +275,49 @@ pub struct ServeArgs {
     #[arg(long)]
     pub tls_key: Option<PathBuf>,
 
+    /// Allow an externally reachable listener without TLS.
+    #[arg(long)]
+    pub insecure_plaintext: bool,
+
     /// Maximum concurrent unauthenticated connections allowed (default: 100)
     #[arg(long, default_value = "100")]
     pub max_unauth_conns: usize,
+}
+
+/// Reject plaintext listeners that are reachable beyond the local machine.
+pub fn validate_serve_transport(
+    bind: &str,
+    tls_enabled: bool,
+    allow_insecure_plaintext: bool,
+) -> anyhow::Result<()> {
+    if tls_enabled || allow_insecure_plaintext || bind_is_loopback(bind) {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "refusing plaintext bind on {bind}; configure TLS or use --insecure-plaintext to opt in"
+        )
+    }
+}
+
+fn bind_is_loopback(bind: &str) -> bool {
+    if let Ok(address) = bind.parse::<std::net::SocketAddr>() {
+        return address.ip().is_loopback();
+    }
+    bind.rsplit_once(':')
+        .is_some_and(|(host, _)| host.trim_matches(['[', ']']) == "localhost")
+}
+
+#[cfg(test)]
+mod serve_security_tests {
+    use super::validate_serve_transport;
+
+    #[test]
+    fn public_plaintext_bind_requires_explicit_opt_in() {
+        assert!(validate_serve_transport("0.0.0.0:7777", false, false).is_err());
+        assert!(validate_serve_transport("127.0.0.1:7777", false, false).is_ok());
+        assert!(validate_serve_transport("0.0.0.0:7777", true, false).is_ok());
+        assert!(validate_serve_transport("0.0.0.0:7777", false, true).is_ok());
+    }
 }
 
 #[derive(Args, Debug)]
@@ -293,4 +333,12 @@ pub struct ConnectArgs {
     /// Optional passphrase for decrypting .inkkey file
     #[arg(short, long)]
     pub passphrase: Option<String>,
+
+    /// Encrypt the connection with TLS and validate the server certificate.
+    #[arg(long)]
+    pub tls: bool,
+
+    /// PEM certificate authority used to validate the TLS server certificate.
+    #[arg(long, requires = "tls")]
+    pub tls_ca: Option<PathBuf>,
 }

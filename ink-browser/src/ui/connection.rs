@@ -34,6 +34,7 @@ pub struct ConnectionView {
     pub remote_host: String,
     pub remote_port: String,
     pub remote_tls: bool,
+    pub remote_tls_ca_path: String,
     pub remote_key_path: String,
     pub remote_passphrase: String,
 
@@ -51,6 +52,7 @@ impl Default for ConnectionView {
             remote_host: "127.0.0.1".to_string(),
             remote_port: "7777".to_string(),
             remote_tls: false,
+            remote_tls_ca_path: String::new(),
             remote_key_path: String::new(),
             remote_passphrase: String::new(),
             error_message: None,
@@ -293,6 +295,21 @@ impl ConnectionView {
         ui.add_space(8.0);
         ui.checkbox(&mut self.remote_tls, "Enable TLS 1.3 encryption");
 
+        if self.remote_tls {
+            ui.label(RichText::new("TLS CA Certificate (PEM):").strong());
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut self.remote_tls_ca_path);
+                if ui.button("Browse...").clicked() {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .add_filter("PEM certificate", &["pem", "crt", "cer"])
+                        .pick_file()
+                    {
+                        self.remote_tls_ca_path = file.to_string_lossy().to_string();
+                    }
+                }
+            });
+        }
+
         let is_loopback = self.remote_host == "127.0.0.1"
             || self.remote_host == "localhost"
             || self.remote_host == "::1";
@@ -358,7 +375,18 @@ impl ConnectionView {
                 }
             };
 
-            match RemoteBackend::connect(self.remote_host.trim(), port, self.remote_tls, keypair) {
+            let tls_ca_path = if self.remote_tls_ca_path.trim().is_empty() {
+                None
+            } else {
+                Some(Path::new(self.remote_tls_ca_path.trim()))
+            };
+            match RemoteBackend::connect(
+                self.remote_host.trim(),
+                port,
+                self.remote_tls,
+                tls_ca_path,
+                keypair,
+            ) {
                 Ok(backend) => {
                     settings.add_recent_remote(
                         self.remote_host.trim(),

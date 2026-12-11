@@ -47,8 +47,9 @@ fn test_remote_backend_end_to_end() {
             .expect("start TcpDaemon")
     });
 
-    let backend = RemoteBackend::connect(&addr.ip().to_string(), addr.port(), false, admin_kp)
-        .expect("RemoteBackend connect");
+    let backend =
+        RemoteBackend::connect(&addr.ip().to_string(), addr.port(), false, None, admin_kp)
+            .expect("RemoteBackend connect");
 
     assert!(backend.session_info().is_admin());
     assert!(backend.session_info().latency_ms.is_some());
@@ -117,5 +118,52 @@ fn test_remote_backend_end_to_end() {
         other => panic!("Expected Scalar(2), got {other:?}"),
     }
 
+    server_handle.abort();
+}
+
+#[test]
+fn remote_backend_uses_tls_ca_and_rejects_untrusted_certificate() {
+    let dir = tempdir().expect("tempdir");
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_path = dir.path().join("server.pem");
+    let key_path = dir.path().join("server-key.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+
+    let (acceptor, cert_hash) = ink_server::server::load_tls_config(&cert_path, &key_path).unwrap();
+    let db_dir = dir.path().join("database");
+    let keypair = Keypair::generate();
+    let (store, _) = Store::init_with_admin(&db_dir, Some(keypair.clone())).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (addr, server_handle) = rt.block_on(async {
+        TcpDaemon::start_with_tls(store, "127.0.0.1:0", 20, Some((acceptor, cert_hash)))
+            .await
+            .expect("start TLS TcpDaemon")
+    });
+
+    let backend = RemoteBackend::connect(
+        "localhost",
+        addr.port(),
+        true,
+        Some(&cert_path),
+        keypair.clone(),
+    )
+    .expect("trusted TLS connection");
+    assert!(backend.session_info().latency_ms.is_some());
+
+    let other_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let other_ca_path = dir.path().join("untrusted.pem");
+    std::fs::write(&other_ca_path, other_cert.cert.pem()).unwrap();
+    let rejected = RemoteBackend::connect(
+        "localhost",
+        addr.port(),
+        true,
+        Some(&other_ca_path),
+        keypair,
+    );
+    assert!(rejected.is_err(), "untrusted TLS CA must be rejected");
     server_handle.abort();
 }

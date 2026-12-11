@@ -1,6 +1,6 @@
 [package]
 name        = "ink-server"
-description = "CLI binary and IWP/1.0 TCP server daemon for the Ink database"
+description = "CLI binary and IWP/2.0 TCP server daemon for the Ink database"
 version.workspace    = true
 edition.workspace    = true
 authors.workspace    = true
