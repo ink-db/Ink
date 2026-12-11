@@ -33,3 +33,4 @@
 | [0030](./0030-reserved-access-table-write-protection.md) | Reserved access table write protection | 2026-12-10 | Access control |
 | [0031](./0031-validate-access-registry-replay.md) | Validate access registry replay | 2026-12-10 | Access control / Security |
 | [0032](./0032-read-only-integrity-verification.md) | Read-only integrity verification | 2026-12-10 | Storage / Security |
+| [0033](./0033-verify-append-challenge-before-signing.md) | Verify append challenges before signing | 2026-12-10 | Network / Security |

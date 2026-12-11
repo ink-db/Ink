@@ -773,6 +773,7 @@ async fn handle_client(
                     record_id: next_id,
                     timestamp_us: now as u64,
                     canonical_record_hash,
+                    prev_hash,
                     lease_duration_ms: 2000,
                 };
                 framed.send(chal.to_frame(stream_id)?).await?;

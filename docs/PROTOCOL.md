@@ -1,6 +1,6 @@
-# Ink Wire Protocol Reference (IWP/1.0)
+# Ink Wire Protocol Reference (IWP/2.0)
 
-**Protocol version:** `1` (`0x01`)
+**Protocol version:** `2` (`0x02`)
 **Transport in the current server:** TCP
 **Integer encoding:** Little-endian
 
@@ -13,7 +13,7 @@ A frame contains an 18-byte header, a payload of at most 64 MiB, and a four-byte
 | Offset | Size | Field | Description |
 |---|---:|---|---|
 | `0..3` | 3 | Magic | ASCII `INK` |
-| `3` | 1 | Version | `0x01` |
+| `3` | 1 | Version | `0x02` |
 | `4` | 1 | Type | Frame type identifier |
 | `5` | 1 | Flags | EOS (`0x01`) and compressed (`0x02`) bits |
 | `6..10` | 4 | Stream ID | Unsigned 32-bit correlation identifier |
@@ -63,7 +63,9 @@ The challenge digest binds the database ID, session ID, server nonce, and leaf T
 
 `QUERY_REQ` contains a 32-bit byte length followed by the UTF-8 IQL statement. Row headers and row data use their message encoders in `ink-proto/src/messages.rs`.
 
-The append exchange is represented by `APPEND_INIT`, `APPEND_CHALLENGE`, and `APPEND_COMMIT`. The challenge contains the server-assigned record fields used in the canonical record hash; the commit contains the author's Ed25519 signature.
+The append exchange is represented by `APPEND_INIT`, `APPEND_CHALLENGE`, and `APPEND_COMMIT`. The 100-byte challenge payload contains the lease token (16 bytes), record ID (8), timestamp (8), canonical record hash (32), previous table hash (32), and lease duration (4). Before signing, the client recomputes the record hash from its requested table and JSON, its public key, the assigned ID and timestamp, zero flags, no correction target, and the supplied previous hash. A mismatch aborts the exchange without sending a signature. The commit contains the author's Ed25519 signature over the locally computed hash.
+
+IWP/2.0 changes the `APPEND_CHALLENGE` payload and is not wire-compatible with IWP/1.0. Both peers must use the same protocol version.
 
 ## Merkle proof messages
 
