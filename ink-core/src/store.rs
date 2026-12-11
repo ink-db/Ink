@@ -59,6 +59,15 @@ const META_FILENAME: &str = "ink.meta";
 /// Name of the segments subdirectory.
 const SEGMENTS_DIR: &str = "segments";
 
+fn reject_reserved_table(table: &str) -> Result<()> {
+    if table.starts_with("_ink_") {
+        return Err(InkError::InvalidAccessRecord(format!(
+            "generic writes to reserved table '{table}' are not allowed"
+        )));
+    }
+    Ok(())
+}
+
 // DatabaseMeta
 
 /// Persistent metadata stored in `<data_dir>/ink.meta` (JSON).
@@ -226,8 +235,13 @@ impl Store {
 
     /// Bootstrap the genesis admin grant into the `_ink_access` system table.
     pub fn bootstrap_admin(&mut self, admin_key: &Keypair) -> Result<Record> {
+        if self.meta.next_global_id != 0 {
+            return Err(InkError::InvalidAccessRecord(
+                "genesis administrator can only be bootstrapped into an empty database".into(),
+            ));
+        }
         let payload = create_genesis_admin_payload(&admin_key.public_key());
-        self.append_signed(SYSTEM_TABLE_ACCESS, &payload, Some(admin_key))
+        self.append_access_record(&payload, admin_key)
     }
 
     /// Open an existing Ink database at `data_dir`.
@@ -360,6 +374,16 @@ impl Store {
         data: &[u8],
         keypair: Option<&Keypair>,
     ) -> Result<Record> {
+        reject_reserved_table(table)?;
+        self.append_signed_internal(table, data, keypair)
+    }
+
+    fn append_signed_internal(
+        &mut self,
+        table: &str,
+        data: &[u8],
+        keypair: Option<&Keypair>,
+    ) -> Result<Record> {
         validate_table_name(table)?;
         validate_data(data)?;
 
@@ -447,7 +471,7 @@ impl Store {
 
         // If this record belongs to the access registry, update materialized ACL.
         if table == SYSTEM_TABLE_ACCESS {
-            let _ = self.acl.apply_record(&record);
+            self.acl.apply_record(&record)?;
         }
 
         // Persist the updated meta (best-effort; can be rebuilt from segments).
@@ -486,6 +510,7 @@ impl Store {
         assigned_id: u64,
         assigned_timestamp: i64,
     ) -> Result<Record> {
+        reject_reserved_table(table)?;
         validate_table_name(table)?;
         validate_data(data)?;
 
@@ -564,7 +589,7 @@ impl Store {
         self.meta.next_global_id = assigned_id + 1;
 
         if table == SYSTEM_TABLE_ACCESS {
-            let _ = self.acl.apply_record(&record);
+            self.acl.apply_record(&record)?;
         }
 
         let _ = self.save_meta();
@@ -597,6 +622,7 @@ impl Store {
             .ok_or(InkError::NotFound(original_id))?
             .clone();
         let table = original_loc.table.clone();
+        reject_reserved_table(&table)?;
 
         // Build correction payload: merge reason into the data JSON.
         let mut payload: serde_json::Value =
@@ -741,7 +767,7 @@ impl Store {
         };
         let payload =
             serde_json::to_vec(&action).map_err(|e| InkError::InvalidJson(e.to_string()))?;
-        self.append_signed(SYSTEM_TABLE_ACCESS, &payload, Some(admin_key))
+        self.append_access_record(&payload, admin_key)
     }
 
     /// Revoke a role or table access from a subject key, signed by an administrator key.
@@ -771,7 +797,11 @@ impl Store {
         };
         let payload =
             serde_json::to_vec(&action).map_err(|e| InkError::InvalidJson(e.to_string()))?;
-        self.append_signed(SYSTEM_TABLE_ACCESS, &payload, Some(admin_key))
+        self.append_access_record(&payload, admin_key)
+    }
+
+    fn append_access_record(&mut self, payload: &[u8], admin_key: &Keypair) -> Result<Record> {
+        self.append_signed_internal(SYSTEM_TABLE_ACCESS, payload, Some(admin_key))
     }
 
     // Read path
@@ -1600,6 +1630,41 @@ mod tests {
 
         let v = store.verify_table("sales").unwrap();
         assert!(v.is_valid);
+    }
+
+    #[test]
+    fn generic_writes_cannot_target_reserved_tables() {
+        let dir = tempdir().unwrap();
+        let (mut store, admin) = Store::init_with_admin(dir.path(), None).unwrap();
+        let before = store.status().record_count;
+        assert!(store.bootstrap_admin(&Keypair::generate()).is_err());
+
+        assert!(store.append("_ink_access", br#"{}"#).is_err());
+        assert!(store
+            .append_signed("_ink_access", br#"{}"#, Some(&admin))
+            .is_err());
+        assert!(store
+            .append_signed_with_signature(
+                "_ink_access",
+                br#"{}"#,
+                admin.public_key(),
+                admin.sign(&[0u8; 32]),
+                store.next_global_id(),
+                now_micros(),
+            )
+            .is_err());
+        assert!(store
+            .append_correction_signed(0, br#"{}"#, "reserved table", Some(&admin))
+            .is_err());
+        assert_eq!(store.status().record_count, before);
+
+        let subject = Keypair::generate();
+        store
+            .grant(&admin, subject.public_key(), "reader", Role::Reader, vec!["*".into()], None)
+            .unwrap();
+        store
+            .revoke(&admin, subject.public_key(), None, vec!["*".into()], "done")
+            .unwrap();
     }
 
     #[test]

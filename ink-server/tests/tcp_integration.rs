@@ -140,6 +140,33 @@ async fn test_tcp_handshake_auth_append_and_query() {
 }
 
 #[tokio::test]
+async fn append_init_rejects_reserved_access_table_for_wildcard_writer() {
+    let dir = tempdir().unwrap();
+    let admin = Keypair::generate();
+    let writer = Keypair::generate();
+    let (mut store, _) = Store::init_with_admin(dir.path(), Some(admin.clone())).unwrap();
+    store
+        .grant(
+            &admin,
+            writer.public_key(),
+            "wildcard-writer",
+            Role::Writer,
+            vec!["*".into()],
+            None,
+        )
+        .unwrap();
+    let (addr, _server_task) = TcpDaemon::start(store, "127.0.0.1:0", 50).await.unwrap();
+    let mut connection = Connection::connect(&addr.to_string(), &writer, None)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        connection.append("_ink_access", r#"{"action":"GRANT"}"#).await,
+        Err(ClientError::AccessDenied(_))
+    ));
+}
+
+#[tokio::test]
 async fn test_tls_handshake_cert_hash_binding_and_query() {
     let dir = tempdir().unwrap();
     let admin_kp = Keypair::generate();

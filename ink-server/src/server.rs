@@ -665,6 +665,16 @@ async fn handle_client(
             FrameType::AppendInit => {
                 let init = AppendInitMsg::from_payload(&frame.payload)?;
 
+                if init.table_name.starts_with("_ink_") {
+                    let fail = AuthFailMsg {
+                        error_code: ErrorCode::AccessDenied.as_u16(),
+                        reason: "Access denied: writes to reserved system tables are not allowed"
+                            .into(),
+                    };
+                    framed.send(fail.to_frame(stream_id)?).await?;
+                    continue;
+                }
+
                 let st = store.read().await;
                 let now = now_micros();
 

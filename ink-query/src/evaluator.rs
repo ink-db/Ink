@@ -831,6 +831,31 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_writer_cannot_append_access_control_records() {
+        let dir = tempdir().unwrap();
+        let (mut store, admin) = Store::init_with_admin(dir.path(), None).unwrap();
+        let writer = Keypair::generate();
+        store
+            .grant(
+                &admin,
+                writer.public_key(),
+                "writer",
+                Role::Writer,
+                vec!["*".into()],
+                None,
+            )
+            .unwrap();
+
+        let result = crate::query_authenticated(
+            &mut store,
+            r#"APPEND TO "_ink_access" {"action":"GRANT","subject_key":"x","role":"admin"}"#,
+            Some(&writer.public_key()),
+            false,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn test_remote_signed_with_rejected() {
         let dir = tempdir().unwrap();
         let (mut store, admin_kp) = Store::init_with_admin(dir.path(), None).unwrap();
