@@ -325,6 +325,7 @@ impl Store {
         // Reconstruct materialized ACL registry from _ink_access records.
         let mut acl = AclRegistry::new();
         let access_ids = index.ids_for_table(SYSTEM_TABLE_ACCESS);
+        let mut previous_access_hash = [0u8; 32];
         for id in access_ids {
             if let Some(loc) = index.get(*id) {
                 let seg_path = segments_dir
@@ -338,9 +339,18 @@ impl Store {
                 } else {
                     sealed_path
                 };
-                if let Ok(rec) = read_record_at(&path, loc.byte_offset) {
-                    let _ = acl.apply_record(&rec);
+                let rec = read_record_at(&path, loc.byte_offset).map_err(|error| {
+                    InkError::InvalidAccessRecord(format!(
+                        "could not read access record #{id}: {error}"
+                    ))
+                })?;
+                if rec.prev_hash != previous_access_hash {
+                    return Err(InkError::InvalidAccessRecord(format!(
+                        "hash chain break at access record #{id}"
+                    )));
                 }
+                acl.apply_record(&rec)?;
+                previous_access_hash = rec.record_hash;
             }
         }
 
@@ -1665,6 +1675,119 @@ mod tests {
         store
             .revoke(&admin, subject.public_key(), None, vec!["*".into()], "done")
             .unwrap();
+    }
+
+    #[test]
+    fn opening_rejects_anonymous_non_admin_and_forged_access_records() {
+        use crate::auth::AccessAction;
+        use crate::crypto::{ANONYMOUS_AUTHOR, EMPTY_SIGNATURE};
+        use crate::segment::write_record_frame;
+
+        fn record(
+            id: u64,
+            data: Vec<u8>,
+            signer: Option<&Keypair>,
+            prev_hash: [u8; 32],
+        ) -> Record {
+            let timestamp = now_micros();
+            let author = signer.map(Keypair::public_key).unwrap_or(ANONYMOUS_AUTHOR);
+            let record_hash = compute_record_hash(
+                id,
+                timestamp,
+                SYSTEM_TABLE_ACCESS,
+                &author,
+                0,
+                None,
+                &data,
+                &prev_hash,
+            );
+            Record {
+                id,
+                timestamp,
+                table: SYSTEM_TABLE_ACCESS.into(),
+                author,
+                data,
+                flags: 0,
+                correction_of: None,
+                prev_hash,
+                record_hash,
+                signature: signer
+                    .map(|key| key.sign(&record_hash))
+                    .unwrap_or(EMPTY_SIGNATURE),
+            }
+        }
+
+        fn add_raw_record(dir: &Path, rec: &Record, first: bool) {
+            let table_dir = dir.join(SEGMENTS_DIR).join(SYSTEM_TABLE_ACCESS);
+            fs::create_dir_all(&table_dir).unwrap();
+            let path = table_dir.join("seg_000000.ink");
+            if first {
+                let mut writer = SegmentWriter::create(path, 0, DEFAULT_SEGMENT_SIZE_BYTES).unwrap();
+                writer.append_record(rec).unwrap();
+            } else {
+                let mut file = OpenOptions::new().append(true).open(path).unwrap();
+                write_record_frame(&mut file, rec).unwrap();
+            }
+        }
+
+        let anon_dir = tempdir().unwrap();
+        drop(Store::init(anon_dir.path()).unwrap());
+        let admin = Keypair::generate();
+        let genesis = create_genesis_admin_payload(&admin.public_key());
+        add_raw_record(anon_dir.path(), &record(0, genesis, None, [0; 32]), true);
+        assert!(Store::open(anon_dir.path()).is_err());
+
+        let outsider_dir = tempdir().unwrap();
+        let (outsider_store, trusted_admin) =
+            Store::init_with_admin(outsider_dir.path(), None).unwrap();
+        let outsider = Keypair::generate();
+        let outsider_grant = AccessAction::Grant {
+            subject_key: outsider.public_key(),
+            subject_label: "forged-admin".into(),
+            role: Role::Admin,
+            tables: vec!["*".into()],
+            expires_at: None,
+            granted_by: trusted_admin.public_key(),
+        };
+        let genesis = outsider_store.get_record(0).unwrap();
+        drop(outsider_store);
+        add_raw_record(
+            outsider_dir.path(),
+            &record(
+                1,
+                serde_json::to_vec(&outsider_grant).unwrap(),
+                Some(&outsider),
+                genesis.record_hash,
+            ),
+            false,
+        );
+        assert!(Store::open(outsider_dir.path()).is_err());
+
+        let forged_dir = tempdir().unwrap();
+        let (forged_store, trusted_admin) =
+            Store::init_with_admin(forged_dir.path(), None).unwrap();
+        let reader = Keypair::generate();
+        let forged_grant = AccessAction::Grant {
+            subject_key: reader.public_key(),
+            subject_label: "reader".into(),
+            role: Role::Reader,
+            tables: vec!["sales".into()],
+            expires_at: None,
+            granted_by: Keypair::generate().public_key(),
+        };
+        let genesis = forged_store.get_record(0).unwrap();
+        drop(forged_store);
+        add_raw_record(
+            forged_dir.path(),
+            &record(
+                1,
+                serde_json::to_vec(&forged_grant).unwrap(),
+                Some(&trusted_admin),
+                genesis.record_hash,
+            ),
+            false,
+        );
+        assert!(Store::open(forged_dir.path()).is_err());
     }
 
     #[test]

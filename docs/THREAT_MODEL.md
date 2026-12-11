@@ -3,7 +3,7 @@
 **Version:** 0
 **Status:** Security properties and implementation limits
 
-Ink is a tamper-evident append-only database. Cryptographic checks can reveal changes to records and histories when a verifier has a trusted reference point. They do not prevent an administrator with direct storage access from replacing or deleting files.
+Ink is a tamper-evident append-only database. Cryptographic checks can reveal changes to records and histories when a verifier has a trusted reference point. They do not prevent an administrator with direct storage access from replacing or deleting files. A complete replacement of `_ink_access` with a new self-signed genesis cannot be distinguished without an externally stored administrator key or tree head.
 
 ## Protected Assets
 
@@ -33,7 +33,7 @@ Ink is a tamper-evident append-only database. Cryptographic checks can reveal ch
 | Unauthenticated remote client | Can attempt protocol handshakes and malformed requests | Challenge-response authentication, 5s handshake timeout, 4 KiB pre-auth frame limit, bounded codec buffer reserve, unauthenticated connection cap, per-IP connection cap, and bounded source-IP rate tracking are present. |
 | Authorized writer | Can append within active writer grants | Signed append attribution, atomic sequential ID reservation, and table-scoped checks associate records with a key. Generic append and correction paths reject reserved `_ink_` tables; access registry writes use the dedicated bootstrap, grant, and revoke paths. |
 | Authorized reader or writer | Can query within access scopes | The query gate applies role checks. Access-control initialization is inferred from active admin grants, so expiry of the final active admin grant can disable query authorization checks. |
-| Database administrator with file access | Can inspect, alter, or delete database files | Payloads are plaintext at rest. Record hashes, signatures, and chains reveal many edits during verification, but total replacement or deletion without an external anchor is not detectable. |
+| Database administrator with file access | Can inspect, alter, or delete database files | Payloads are plaintext at rest. Access registry records are checked for record hash, chain continuity, signatures, genesis authority, active administrator authority, and action author attribution. Complete replacement or deletion without an external anchor is not detectable. |
 | Compromised server process | Can read data and issue operations available to process memory | Records written before compromise remain independently verifiable; keys accessible to the process can be misused. |
 | Lost or stolen signing key | Can prevent its owner from signing or enable impersonation | Encrypted `.inkkey` files can reduce offline theft risk. Grants remain active until expiry or revocation. |
 | Simultaneous loss of all storage copies | Removes the only copies of records | Replication and external witnesses are design areas; the current workspace does not implement a replication service. |

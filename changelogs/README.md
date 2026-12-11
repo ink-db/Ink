@@ -31,3 +31,4 @@
 | [0027](./0027-ink-builder-release-workflow.md) | Ink Builder multi-platform release workflow | 2026-12-06 | Maintenance / CI |
 | [0028](./0028-storage-read-batching-and-query-fastpaths.md) | Segment handle reuse, single-buffer reads, and O(1) query fast paths | 2026-12-06 | Storage / Query |
 | [0030](./0030-reserved-access-table-write-protection.md) | Reserved access table write protection | 2026-12-10 | Access control |
+| [0031](./0031-validate-access-registry-replay.md) | Validate access registry replay | 2026-12-10 | Access control / Security |
