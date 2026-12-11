@@ -329,9 +329,8 @@ pub struct ScanResult {
 ///
 /// # Crash recovery
 ///
-/// If the final frame is incomplete (unexpected EOF while reading frame body)
-/// or has a CRC mismatch, `truncate_at` is set to the byte offset of that
-/// frame's start.  The caller is responsible for actually truncating the file.
+/// If the final frame is incomplete, `truncate_at` is set to its start. The
+/// caller may recover an incomplete tail only in an active segment.
 ///
 /// # Tamper detection
 ///
@@ -404,8 +403,13 @@ pub fn scan_segment(path: &Path) -> Result<ScanResult> {
         }
 
         // --- Step 4: parse fields from the validated frame ---
-        let record = parse_record_from_frame(&frame, frame_start, path)?;
-        records.push((frame_start, record));
+        match parse_record_from_frame(&frame, frame_start, path) {
+            Ok(record) => records.push((frame_start, record)),
+            Err(_) => {
+                corrupt_at = Some(frame_start);
+                break;
+            }
+        }
         current_offset = frame_start + frame_len as u64;
     }
 

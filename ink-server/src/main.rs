@@ -296,7 +296,7 @@ fn main() -> Result<()> {
         }
 
         Commands::Verify(cmd) => {
-            let store = Store::open(&args.dir)
+            let store = Store::open_for_verification(&args.dir)
                 .with_context(|| format!("Failed to open database at {:?}", args.dir))?;
 
             let result = if let Some(table) = cmd.table {

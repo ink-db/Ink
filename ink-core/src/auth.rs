@@ -423,6 +423,11 @@ impl AclRegistry {
             .any(|(k, _)| self.is_admin(k, now_micros))
     }
 
+    /// Whether the registry has processed its genesis grant.
+    pub fn is_configured(&self) -> bool {
+        self.initialized
+    }
+
     /// Returns a reference to the active grants map.
     pub fn list_grants(&self) -> &HashMap<[u8; 32], Vec<RoleGrant>> {
         &self.grants

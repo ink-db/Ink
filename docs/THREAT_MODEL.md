@@ -51,3 +51,9 @@ Ink is a tamper-evident append-only database. Cryptographic checks can reveal ch
 Database segment files contain plaintext JSON payloads. Access control is enforced by the running process and does not prevent direct operating-system file access. Independent verification is meaningful when the verifier compares against a tree head obtained from a trusted source outside the storage administrator's control.
 
 Ink Browser uses an advisory lock for local database access. Its passphrase UI masks input, and key-loading code clears temporary key buffers. These measures reduce accidental disclosure but do not protect against a fully compromised operating system or process.
+
+## Verification Behavior
+
+`ink verify` scans table directories and segment files directly without changing them. It reports malformed headers, incomplete or corrupt frames, record hashes, chain breaks, invalid signatures, table-directory mismatches, and missing or duplicate global IDs. Opening a database for normal use can recover an incomplete final write only in an active segment; corruption blocks subsequent writes. In databases with an access registry, every non-access record must be signed by a key with an active Writer grant for its table at the record timestamp. Existing anonymous records are reported and are not rewritten.
+
+Without a trusted tree head or administrator key stored outside the database, verification cannot detect deletion of a valid suffix or replacement of the access log with a new self-signed genesis. In databases without access control, record authorship is not enforced, so a party able to rewrite a record and recompute its hash and CRC can produce a valid-looking anonymous history.

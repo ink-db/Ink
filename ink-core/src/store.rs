@@ -22,9 +22,9 @@
 //! assert!(result.is_valid);
 //! ```
 
-use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -38,11 +38,9 @@ use crate::index::{InkIndex, RecordLocation};
 use crate::merkle::{ConsistencyProof, InclusionProof, MerkleTree};
 use crate::record::{
     compute_record_hash, validate_data, validate_table_name, Record, FLAG_IS_CORRECTION,
-    MAX_RECORD_DATA_SIZE, MAX_TABLE_NAME_SIZE,
 };
 use crate::segment::{
     list_table_segments, now_micros, read_record_at, scan_segment, SegmentWriter,
-    SEGMENT_HEADER_SIZE,
 };
 
 // Constants
@@ -125,6 +123,14 @@ pub enum VerifyErrorKind {
     ParseError,
     /// A frame length field is outside the valid range.
     InvalidFrameLength,
+    /// A record is stored under a directory that does not match its table field.
+    TableDirectoryMismatch,
+    /// A global record ID is missing, duplicated, or out of sequence.
+    GlobalIdDiscontinuity,
+    /// A record author lacked an active Writer grant at its timestamp.
+    UnauthorizedAuthor,
+    /// A segment ends in a partial frame or contains an invalid header.
+    IncompleteOrInvalidSegment,
 }
 
 /// The result of a [`Store::verify_table`] or [`Store::verify_all`] call.
@@ -181,6 +187,12 @@ pub struct Store {
     merkle_tree: MerkleTree,
     /// In-memory materialized access control registry (rebuilt from _ink_access).
     acl: AclRegistry,
+    /// Errors found while constructing the index from segment files.
+    scan_errors: Vec<VerifyError>,
+    /// True when startup detected malformed on-disk data.
+    corrupt: bool,
+    /// Read-only store opened for verification.
+    read_only: bool,
 }
 
 impl Store {
@@ -219,6 +231,9 @@ impl Store {
             last_hash_per_table: HashMap::new(),
             merkle_tree: MerkleTree::new(),
             acl: AclRegistry::new(),
+            scan_errors: Vec::new(),
+            corrupt: false,
+            read_only: false,
         };
         store.save_meta()?;
         Ok(store)
@@ -249,6 +264,15 @@ impl Store {
     /// Scans all segment files, performs crash recovery (truncates any partial
     /// tail write), and rebuilds the in-memory index.
     pub fn open(data_dir: &Path) -> Result<Self> {
+        Self::open_mode(data_dir, true)
+    }
+
+    /// Open a database for integrity verification without modifying any files.
+    pub fn open_for_verification(data_dir: &Path) -> Result<Self> {
+        Self::open_mode(data_dir, false)
+    }
+
+    fn open_mode(data_dir: &Path, recover_active_tail: bool) -> Result<Self> {
         let meta_path = data_dir.join(META_FILENAME);
         if !meta_path.exists() {
             return Err(InkError::NotADatabase(
@@ -273,6 +297,8 @@ impl Store {
         let mut last_hash_per_table: HashMap<String, [u8; 32]> = HashMap::new();
         let mut writers: HashMap<String, SegmentWriter> = HashMap::new();
         let mut next_global_id: u64 = 0;
+        let mut scan_errors = Vec::new();
+        let mut corrupt = false;
 
         // Scan every table directory.
         if segments_dir.exists() {
@@ -292,22 +318,48 @@ impl Store {
                     None => continue,
                 };
 
-                let (locs, last_hash, writer) =
-                    scan_and_open_table(&table_dir, &table_name, meta.segment_size_bytes)?;
+                let scan = scan_and_open_table(
+                    &table_dir,
+                    &table_name,
+                    meta.segment_size_bytes,
+                    recover_active_tail,
+                )?;
+                corrupt |= scan.corrupt;
+                scan_errors.extend(scan.errors);
 
-                for (id, loc) in locs {
+                for (id, loc) in scan.records {
                     let correction_of = loc.correction_of;
                     next_global_id = next_global_id.max(id + 1);
+                    if index.get(id).is_some() {
+                        corrupt = true;
+                        scan_errors.push(VerifyError {
+                            record_id: id,
+                            kind: VerifyErrorKind::GlobalIdDiscontinuity,
+                            description: format!("duplicate global record ID #{id}"),
+                        });
+                        continue;
+                    }
                     index.insert(id, loc, correction_of);
                 }
 
-                if let Some(hash) = last_hash {
+                if let Some(hash) = scan.last_hash {
                     last_hash_per_table.insert(table_name.clone(), hash);
                 }
 
-                if let Some(w) = writer {
+                if let Some(w) = scan.writer {
                     writers.insert(table_name, w);
                 }
+            }
+        }
+
+        for expected_id in 0..index.record_count() {
+            if index.get(expected_id).is_none() {
+                corrupt = true;
+                scan_errors.push(VerifyError {
+                    record_id: expected_id,
+                    kind: VerifyErrorKind::GlobalIdDiscontinuity,
+                    description: format!("missing global record ID #{expected_id}"),
+                });
             }
         }
 
@@ -339,17 +391,51 @@ impl Store {
                 } else {
                     sealed_path
                 };
-                let rec = read_record_at(&path, loc.byte_offset).map_err(|error| {
-                    InkError::InvalidAccessRecord(format!(
-                        "could not read access record #{id}: {error}"
-                    ))
-                })?;
+                let rec = match read_record_at(&path, loc.byte_offset) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        let access_error = InkError::InvalidAccessRecord(format!(
+                            "could not read access record #{id}: {error}"
+                        ));
+                        if recover_active_tail {
+                            return Err(access_error);
+                        }
+                        corrupt = true;
+                        scan_errors.push(VerifyError {
+                            record_id: *id,
+                            kind: VerifyErrorKind::ParseError,
+                            description: access_error.to_string(),
+                        });
+                        continue;
+                    }
+                };
                 if rec.prev_hash != previous_access_hash {
-                    return Err(InkError::InvalidAccessRecord(format!(
+                    let error = InkError::InvalidAccessRecord(format!(
                         "hash chain break at access record #{id}"
-                    )));
+                    ));
+                    if recover_active_tail {
+                        return Err(error);
+                    }
+                    corrupt = true;
+                    scan_errors.push(VerifyError {
+                        record_id: *id,
+                        kind: VerifyErrorKind::ChainBreak,
+                        description: error.to_string(),
+                    });
+                    continue;
                 }
-                acl.apply_record(&rec)?;
+                if let Err(error) = acl.apply_record(&rec) {
+                    if recover_active_tail {
+                        return Err(error);
+                    }
+                    corrupt = true;
+                    scan_errors.push(VerifyError {
+                        record_id: *id,
+                        kind: VerifyErrorKind::InvalidSignature,
+                        description: error.to_string(),
+                    });
+                    continue;
+                }
                 previous_access_hash = rec.record_hash;
             }
         }
@@ -362,6 +448,9 @@ impl Store {
             last_hash_per_table,
             merkle_tree,
             acl,
+            scan_errors,
+            corrupt,
+            read_only: !recover_active_tail,
         })
     }
 
@@ -394,6 +483,7 @@ impl Store {
         data: &[u8],
         keypair: Option<&Keypair>,
     ) -> Result<Record> {
+        self.ensure_writable()?;
         validate_table_name(table)?;
         validate_data(data)?;
 
@@ -520,6 +610,7 @@ impl Store {
         assigned_id: u64,
         assigned_timestamp: i64,
     ) -> Result<Record> {
+        self.ensure_writable()?;
         reject_reserved_table(table)?;
         validate_table_name(table)?;
         validate_data(data)?;
@@ -625,6 +716,7 @@ impl Store {
         reason: &str,
         keypair: Option<&Keypair>,
     ) -> Result<Record> {
+        self.ensure_writable()?;
         // Verify the original record exists.
         let original_loc = self
             .index
@@ -814,6 +906,24 @@ impl Store {
         self.append_signed_internal(SYSTEM_TABLE_ACCESS, payload, Some(admin_key))
     }
 
+    fn ensure_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(InkError::CorruptRecord {
+                offset: 0,
+                path: self.data_dir.display().to_string(),
+                reason: "database was opened in read-only verification mode".into(),
+            });
+        }
+        if self.corrupt {
+            return Err(InkError::CorruptRecord {
+                offset: 0,
+                path: self.data_dir.display().to_string(),
+                reason: "database contains integrity errors; writes are disabled".into(),
+            });
+        }
+        Ok(())
+    }
+
     // Read path
 
     /// Read a single record by its global ID.
@@ -957,8 +1067,6 @@ impl Store {
     ///
     /// Returns [`InkError::TableNotFound`] if the table directory does not exist.
     pub fn verify_table(&self, table: &str) -> Result<VerifyResult> {
-        use std::io::Read;
-
         let table_dir = self.data_dir.join(SEGMENTS_DIR).join(table);
         if !table_dir.exists() {
             return Err(InkError::TableNotFound(table.to_string()));
@@ -971,179 +1079,98 @@ impl Store {
 
         let mut errors: Vec<VerifyError> = Vec::new();
         let mut records_checked: u64 = 0;
-        let mut is_valid = true;
         let mut prev_record_hash: Option<[u8; 32]> = None;
+        let mut records = Vec::new();
 
-        'outer: for (_seq, path, _sealed) in &segments {
-            let file = File::open(path)?;
-            let mut reader = BufReader::new(file);
+        for (_seq, path, _sealed) in &segments {
+            let scan = match scan_segment(path) {
+                Ok(scan) => scan,
+                Err(error) => {
+                    errors.push(VerifyError {
+                        record_id: 0,
+                        kind: VerifyErrorKind::IncompleteOrInvalidSegment,
+                        description: format!("invalid segment '{}': {error}", path.display()),
+                    });
+                    continue;
+                }
+            };
+            if let Some(offset) = scan.corrupt_at {
+                errors.push(VerifyError {
+                    record_id: scan.records.last().map(|(_, record)| record.id + 1).unwrap_or(0),
+                    kind: VerifyErrorKind::ParseError,
+                    description: format!("corrupt frame at offset {offset} in '{}'", path.display()),
+                });
+            }
+            if let Some(offset) = scan.truncate_at {
+                errors.push(VerifyError {
+                    record_id: scan.records.last().map(|(_, record)| record.id + 1).unwrap_or(0),
+                    kind: VerifyErrorKind::IncompleteOrInvalidSegment,
+                    description: format!("incomplete frame at offset {offset} in '{}'", path.display()),
+                });
+            }
+            records.extend(scan.records.into_iter().map(|(_, record)| record));
+        }
 
-            // Skip the segment header (already validated during open/scan).
-            let mut hdr = [0u8; SEGMENT_HEADER_SIZE];
-            if reader.read_exact(&mut hdr).is_err() {
-                continue; // empty or corrupt segment — skip
+        for record in records {
+            if record.table != table {
+                errors.push(VerifyError {
+                    record_id: record.id,
+                    kind: VerifyErrorKind::TableDirectoryMismatch,
+                    description: format!(
+                        "record #{} names table '{}' but is stored under '{}'",
+                        record.id, record.table, table
+                    ),
+                });
+            }
+            let computed_hash = compute_record_hash(
+                record.id,
+                record.timestamp,
+                &record.table,
+                &record.author,
+                record.flags,
+                record.correction_of,
+                &record.data,
+                &record.prev_hash,
+            );
+            if computed_hash != record.record_hash {
+                errors.push(VerifyError {
+                    record_id: record.id,
+                    kind: VerifyErrorKind::HashMismatch,
+                    description: format!("record #{} has an invalid record hash", record.id),
+                });
+                continue;
             }
 
-            let mut current_offset = SEGMENT_HEADER_SIZE as u64;
-
-            loop {
-                let frame_start = current_offset;
-
-                // Read 4-byte frame length.
-                let mut len_buf = [0u8; 4];
-                match reader.read_exact(&mut len_buf) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => return Err(InkError::Io(e)),
-                }
-
-                let frame_len = u32::from_le_bytes(len_buf) as usize;
-
-                let max_allowed = crate::segment::FRAME_FIXED_OVERHEAD
-                    + MAX_TABLE_NAME_SIZE
-                    + MAX_RECORD_DATA_SIZE;
-                if !(crate::segment::FRAME_FIXED_OVERHEAD..=max_allowed).contains(&frame_len) {
-                    let next_id = self.index.max_id().unwrap_or(0);
-                    errors.push(VerifyError {
-                        record_id: next_id,
-                        kind: VerifyErrorKind::InvalidFrameLength,
-                        description: format!(
-                            "invalid frame length {frame_len} at offset {frame_start} in '{}'",
-                            path.display()
-                        ),
-                    });
-                    is_valid = false;
-                    break 'outer;
-                }
-
-                // Read rest of frame.
-                let mut rest = vec![0u8; frame_len - 4];
-                match reader.read_exact(&mut rest) {
-                    Ok(()) => {}
-                    Err(_) => break, // partial tail — crash recovery remnant
-                }
-
-                let mut frame = Vec::with_capacity(frame_len);
-                frame.extend_from_slice(&len_buf);
-                frame.extend_from_slice(&rest);
-
-                // Check 1: CRC32.
-                let stored_crc = u32::from_le_bytes(frame[frame_len - 4..].try_into().unwrap());
-                let computed_crc = crc32fast::hash(&frame[..frame_len - 4]);
-                if stored_crc != computed_crc {
-                    errors.push(VerifyError {
-                        record_id: 0, // unknown — CRC prevented parsing
-                        kind: VerifyErrorKind::CrcMismatch,
-                        description: format!(
-                            "CRC mismatch at offset {frame_start} in '{}' \
-                             (stored 0x{stored_crc:08X}, computed 0x{computed_crc:08X})",
-                            path.display()
-                        ),
-                    });
-                    is_valid = false;
-                    break 'outer;
-                }
-
-                // Parse the record.
-                let record = match parse_verified_frame(&frame, frame_start, path) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        errors.push(VerifyError {
-                            record_id: 0,
-                            kind: VerifyErrorKind::ParseError,
-                            description: format!(
-                                "parse error at offset {frame_start} in '{}': {e}",
-                                path.display()
-                            ),
-                        });
-                        is_valid = false;
-                        break 'outer;
-                    }
-                };
-
-                // Check 2: record_hash.
-                let computed_hash = compute_record_hash(
-                    record.id,
-                    record.timestamp,
-                    &record.table,
-                    &record.author,
-                    record.flags,
-                    record.correction_of,
-                    &record.data,
-                    &record.prev_hash,
-                );
-                if computed_hash != record.record_hash {
-                    errors.push(VerifyError {
-                        record_id: record.id,
-                        kind: VerifyErrorKind::HashMismatch,
-                        description: format!(
-                            "record #{}: stored hash {} does not match recomputed hash {} \
-                             (data was modified after the record was written)",
-                            record.id,
-                            hex::encode(record.record_hash),
-                            hex::encode(computed_hash),
-                        ),
-                    });
-                    is_valid = false;
-                    break 'outer;
-                }
-
-                // Check 3: prev_hash chain.
-                if let Some(expected) = prev_record_hash {
-                    if record.prev_hash != expected {
-                        errors.push(VerifyError {
-                            record_id: record.id,
-                            kind: VerifyErrorKind::ChainBreak,
-                            description: format!(
-                                "record #{}: prev_hash {} does not match previous record hash {} \
-                                 (record was inserted, removed, or reordered)",
-                                record.id,
-                                hex::encode(record.prev_hash),
-                                hex::encode(expected),
-                            ),
-                        });
-                        is_valid = false;
-                        break 'outer;
-                    }
-                } else if record.prev_hash != [0u8; 32] {
-                    // First record in this table must have all-zero prev_hash.
+            if let Some(expected) = prev_record_hash {
+                if record.prev_hash != expected {
                     errors.push(VerifyError {
                         record_id: record.id,
                         kind: VerifyErrorKind::ChainBreak,
-                        description: format!(
-                            "first record #{} in table '{}' has non-zero prev_hash {}",
-                            record.id,
-                            record.table,
-                            hex::encode(record.prev_hash),
-                        ),
+                        description: format!("record #{} breaks the table hash chain", record.id),
                     });
-                    is_valid = false;
-                    break 'outer;
                 }
-
-                // Check 4: Ed25519 digital signature.
-                if let Err(e) =
-                    verify_signature(&record.author, &record.record_hash, &record.signature)
-                {
-                    errors.push(VerifyError {
-                        record_id: record.id,
-                        kind: VerifyErrorKind::InvalidSignature,
-                        description: format!(
-                            "record #{}: signature verification failed for author {}: {e}",
-                            record.id,
-                            hex::encode(record.author)
-                        ),
-                    });
-                    is_valid = false;
-                    break 'outer;
-                }
-
-                prev_record_hash = Some(record.record_hash);
-                records_checked += 1;
-                current_offset = frame_start + frame_len as u64;
+            } else if record.prev_hash != [0u8; 32] {
+                errors.push(VerifyError {
+                    record_id: record.id,
+                    kind: VerifyErrorKind::ChainBreak,
+                    description: format!("first record #{} has a non-zero previous hash", record.id),
+                });
             }
+
+            if let Err(error) = verify_signature(&record.author, &record.record_hash, &record.signature) {
+                errors.push(VerifyError {
+                    record_id: record.id,
+                    kind: VerifyErrorKind::InvalidSignature,
+                    description: format!("record #{} signature verification failed: {error}", record.id),
+                });
+            }
+
+            prev_record_hash = Some(record.record_hash);
+            records_checked += 1;
         }
 
+        let errors = errors;
+        let is_valid = errors.is_empty();
         Ok(VerifyResult {
             tables_checked: vec![table.to_string()],
             records_checked,
@@ -1152,70 +1179,121 @@ impl Store {
         })
     }
 
-    /// Verify the full integrity of all tables in the database.
-    ///
-    /// Calls [`verify_table`] for each table and aggregates the results.
+    /// Verify on-disk segments, global IDs, signatures, and access authority.
     pub fn verify_all(&self) -> Result<VerifyResult> {
-        let tables = self.index.tables();
-        if tables.is_empty() {
-            return Ok(VerifyResult {
-                tables_checked: vec![],
-                records_checked: 0,
-                is_valid: true, // True?
-                errors: vec![],
-            });
+        let segments_dir = self.data_dir.join(SEGMENTS_DIR);
+        let mut tables = Vec::new();
+        let mut all_records = Vec::new();
+        let mut all_errors = self.scan_errors.clone();
+        let mut records_checked = 0;
+
+        if segments_dir.exists() {
+            for entry in fs::read_dir(&segments_dir)? {
+                let entry = entry?;
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let Some(table) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                tables.push(table.clone());
+                match self.verify_table(&table) {
+                    Ok(result) => {
+                        records_checked += result.records_checked;
+                        all_errors.extend(result.errors);
+                    }
+                    Err(error) => all_errors.push(VerifyError {
+                        record_id: 0,
+                        kind: VerifyErrorKind::IncompleteOrInvalidSegment,
+                        description: format!("error verifying table '{table}': {error}"),
+                    }),
+                }
+
+                for (_seq, path, _sealed) in list_table_segments(&entry.path())? {
+                    if let Ok(scan) = scan_segment(&path) {
+                        all_records.extend(scan.records.into_iter().map(|(_, record)| record));
+                    }
+                }
+            }
+        }
+        tables.sort();
+        all_records.sort_by_key(|record| record.id);
+
+        let mut seen = HashSet::new();
+        for (expected, record) in all_records.iter().enumerate() {
+            if !seen.insert(record.id) || record.id != expected as u64 {
+                all_errors.push(VerifyError {
+                    record_id: record.id,
+                    kind: VerifyErrorKind::GlobalIdDiscontinuity,
+                    description: format!(
+                        "expected global record ID {expected}, found #{}",
+                        record.id
+                    ),
+                });
+            }
         }
 
-        let mut all_errors = Vec::new();
-        let mut total_records = 0u64;
-        let mut overall_valid = true;
-
-        for table in &tables {
-            match self.verify_table(table) {
-                Ok(result) => {
-                    total_records += result.records_checked;
-                    if !result.is_valid {
-                        overall_valid = false;
-                    }
-                    all_errors.extend(result.errors);
-                }
-                Err(e) => {
-                    overall_valid = false;
+        let mut replayed_acl = AclRegistry::new();
+        for record in &all_records {
+            if record.table == SYSTEM_TABLE_ACCESS {
+                if let Err(error) = replayed_acl.apply_record(record) {
                     all_errors.push(VerifyError {
-                        record_id: 0,
-                        kind: VerifyErrorKind::ParseError,
-                        description: format!("error verifying table '{table}': {e}"),
+                        record_id: record.id,
+                        kind: VerifyErrorKind::InvalidSignature,
+                        description: error.to_string(),
+                    });
+                }
+            } else if replayed_acl.is_configured()
+                && !replayed_acl.is_authorized(&record.author, Role::Writer, &record.table, record.timestamp)
+            {
+                all_errors.push(VerifyError {
+                    record_id: record.id,
+                    kind: VerifyErrorKind::UnauthorizedAuthor,
+                    description: format!(
+                        "author of record #{} lacked an active Writer grant for table '{}'",
+                        record.id, record.table
+                    ),
+                });
+                if record.author == ANONYMOUS_AUTHOR {
+                    all_errors.push(VerifyError {
+                        record_id: record.id,
+                        kind: VerifyErrorKind::InvalidSignature,
+                        description: format!(
+                            "record #{} is unsigned in a database with access control",
+                            record.id
+                        ),
                     });
                 }
             }
         }
 
-        // Verify that the global Merkle tree matches the records on disk.
         let mut expected_tree = MerkleTree::new();
-        for id in 0..self.meta.next_global_id {
-            if let Some(loc) = self.index.get(id) {
-                expected_tree.append(&loc.record_hash);
-            }
+        for record in &all_records {
+            expected_tree.append(&record.record_hash);
         }
         if expected_tree.root_hash() != self.merkle_tree.root_hash() {
-            overall_valid = false;
             all_errors.push(VerifyError {
                 record_id: 0,
                 kind: VerifyErrorKind::MerkleMismatch,
                 description: format!(
-                    "Merkle tree head mismatch: store has {}, recomputed from records has {}",
-                    self.merkle_tree.root_hash_hex(),
-                    expected_tree.root_hash_hex()
+                    "Merkle root on disk {} differs from the opened tree {}",
+                    expected_tree.root_hash_hex(),
+                    self.merkle_tree.root_hash_hex()
                 ),
             });
         }
 
         Ok(VerifyResult {
             tables_checked: tables,
-            records_checked: total_records,
-            is_valid: overall_valid,
+            records_checked,
+            is_valid: all_errors.is_empty(),
             errors: all_errors,
         })
+    }
+
+    /// Verify a table without modifying any segment file.
+    pub fn verify_table_read_only(&self, table: &str) -> Result<VerifyResult> {
+        self.verify_table(table)
     }
 
     // Metadata / status
@@ -1308,11 +1386,13 @@ impl Store {
 
 // Module-private helpers
 
-type TableScanResult = (
-    Vec<(u64, RecordLocation)>,
-    Option<[u8; 32]>,
-    Option<SegmentWriter>,
-);
+struct TableScanResult {
+    records: Vec<(u64, RecordLocation)>,
+    last_hash: Option<[u8; 32]>,
+    writer: Option<SegmentWriter>,
+    errors: Vec<VerifyError>,
+    corrupt: bool,
+}
 
 /// Scan all segments in a table directory and open an active writer.
 ///
@@ -1324,31 +1404,52 @@ fn scan_and_open_table(
     table_dir: &Path,
     table_name: &str,
     max_seg_size: u64,
+    recover_active_tail: bool,
 ) -> Result<TableScanResult> {
     let segments = list_table_segments(table_dir)?;
 
     let mut all_records: Vec<(u64, RecordLocation)> = Vec::new();
     let mut last_hash: Option<[u8; 32]> = None;
     let mut active_writer: Option<SegmentWriter> = None;
+    let mut errors = Vec::new();
+    let mut corrupt = false;
 
     for (seq, path, is_sealed) in &segments {
-        let scan = scan_segment(path)?;
+        let scan = match scan_segment(path) {
+            Ok(scan) => scan,
+            Err(error) => {
+                corrupt = true;
+                errors.push(VerifyError {
+                    record_id: 0,
+                    kind: VerifyErrorKind::IncompleteOrInvalidSegment,
+                    description: format!("invalid segment '{}': {error}", path.display()),
+                });
+                continue;
+            }
+        };
+
+        if let Some(offset) = scan.corrupt_at {
+            corrupt = true;
+            errors.push(VerifyError {
+                record_id: scan.records.last().map(|(_, record)| record.id + 1).unwrap_or(0),
+                kind: VerifyErrorKind::ParseError,
+                description: format!("corrupt frame at offset {offset} in '{}'", path.display()),
+            });
+        }
 
         // Handle crash recovery: truncate the tail if needed.
         if let Some(trunc) = scan.truncate_at {
-            if *is_sealed {
-                // Sealed segments shouldn't need truncation.  Log a warning
-                // but proceed — the hash-chain check in verify() will catch
-                // any actual tampering.
-                eprintln!(
-                    "ink: WARNING: sealed segment '{}' has a corrupt tail at offset {}; \
-                     truncating for recovery",
-                    path.display(),
-                    trunc
-                );
-            }
-            // Open in read-write mode for truncation, then close.
-            {
+            if *is_sealed || !recover_active_tail || scan.corrupt_at.is_some() {
+                corrupt = true;
+                errors.push(VerifyError {
+                    record_id: scan.records.last().map(|(_, record)| record.id + 1).unwrap_or(0),
+                    kind: VerifyErrorKind::IncompleteOrInvalidSegment,
+                    description: format!(
+                        "incomplete frame at offset {trunc} in '{}'",
+                        path.display()
+                    ),
+                });
+            } else {
                 let f = OpenOptions::new().write(true).open(path)?;
                 f.set_len(trunc)?;
                 f.sync_all()?;
@@ -1357,6 +1458,17 @@ fn scan_and_open_table(
 
         // Collect valid records into the index.
         for (byte_offset, record) in scan.records {
+            if record.table != table_name {
+                corrupt = true;
+                errors.push(VerifyError {
+                    record_id: record.id,
+                    kind: VerifyErrorKind::TableDirectoryMismatch,
+                    description: format!(
+                        "record #{} names table '{}' but is stored under '{}'",
+                        record.id, record.table, table_name
+                    ),
+                });
+            }
             last_hash = Some(record.record_hash);
             all_records.push((
                 record.id,
@@ -1372,38 +1484,25 @@ fn scan_and_open_table(
         }
 
         // Open a writer for the active (non-sealed) segment.
-        if !is_sealed {
+        if !is_sealed && recover_active_tail && !corrupt {
             let writer = SegmentWriter::open(path.clone(), *seq, max_seg_size)?;
             active_writer = Some(writer);
         }
     }
 
-    Ok((all_records, last_hash, active_writer))
+    Ok(TableScanResult {
+        records: all_records,
+        last_hash,
+        writer: active_writer,
+        errors,
+        corrupt,
+    })
 }
 
 /// Create the first segment writer for a table that has no existing segments.
 fn create_first_writer(table_dir: &Path, max_seg_size: u64) -> Result<SegmentWriter> {
     let path = table_dir.join("seg_000000.ink");
     SegmentWriter::create(path, 0, max_seg_size)
-}
-
-/// Parse a record from an already CRC-verified frame buffer.
-///
-/// This is an alias into the segment module's private parser, exposed here
-/// because the verify path in this module needs it.
-fn parse_verified_frame(_frame: &[u8], file_offset: u64, path: &Path) -> Result<Record> {
-    // Re-use the segment module's parser by calling read_record_at on a
-    // cursor.  We build a minimal in-memory "file" that contains just this
-    // frame, pre-seek-ed to the right position.
-    //
-    // We can't call parse_record_from_frame directly (it's private to the
-    // segment module), so we route through read_record_at which re-reads the
-    // frame from disk.  For verify() this is acceptable since we don't cache
-    // anything else.
-    //
-    // TODO (Phase 3): expose parse_record_from_frame publicly to avoid the
-    // extra disk seek.
-    read_record_at(path, file_offset)
 }
 
 // Tests
