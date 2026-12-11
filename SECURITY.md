@@ -16,8 +16,8 @@ Security fixes are applied to the latest release and the `stable` branch. Older 
 
 ## Reporting a vulnerability
 
-[!CAUTION]
-**Please do not report security issues in public issues, pull requests, or discussions.**
+> [!CAUTION]
+> **Please do not report security issues in public issues, pull requests, or discussions.**
 
 Report them privately through [GitHub private vulnerability reporting](https://github.com/ink-db/Ink/security/advisories/new).
 
