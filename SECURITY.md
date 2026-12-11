@@ -30,7 +30,8 @@ Include as much of the following as you can:
 - A suggested fix, if you have one 
 
 > [!NOTE]
-> Do not include real private keys, passphrases, or production data.
+> Do not include real private keys, passphrases, or production data
+
 ## Scope
 
 ### In scope
