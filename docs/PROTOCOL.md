@@ -67,6 +67,8 @@ The append exchange is represented by `APPEND_INIT`, `APPEND_CHALLENGE`, and `AP
 
 IWP/2.0 changes the `APPEND_CHALLENGE` payload and is not wire-compatible with IWP/1.0. Both peers must use the same protocol version.
 
+Remote `APPEND` statements in ACL databases must use the signed append exchange. Remote `CORRECT` is unsupported because no signed correction message flow is defined; the server returns an explicit error rather than creating an unsigned correction.
+
 ## Merkle proof messages
 
 `TREE_HEAD_REQ` and `TREE_HEAD_RESP` carry the tree size and current root hash. `PROOF_REQ` and `PROOF_RESP` encode record inclusion proof data. Both endpoints enforce `Role::Reader` ACL authorization on the requested table (and verify record table ownership in `PROOF_REQ`).

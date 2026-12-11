@@ -650,6 +650,18 @@ async fn handle_client(
                         );
                         let (error_code, reason) = if err_str.contains("Access denied") {
                             (ErrorCode::AccessDenied.as_u16(), "Access denied".to_string())
+                        } else if err_str.contains("remote CORRECT is not supported") {
+                            (
+                                ErrorCode::QueryExecFailed.as_u16(),
+                                "remote CORRECT is not supported because IWP has no signed correction flow"
+                                    .to_string(),
+                            )
+                        } else if err_str.contains("remote APPEND queries require") {
+                            (
+                                ErrorCode::QueryExecFailed.as_u16(),
+                                "remote APPEND queries require the signed AppendInit/AppendCommit flow"
+                                    .to_string(),
+                            )
                         } else {
                             (
                                 ErrorCode::QueryExecFailed.as_u16(),

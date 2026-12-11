@@ -61,42 +61,42 @@ fn test_remote_backend_end_to_end() {
         )
         .expect("append_record");
 
-    let corr = backend
+    let correction = backend
         .correct_record(
             appended.id,
             serde_json::json!({ "customer": "Acme Corp", "amount": 300 }),
             "updated amount",
         )
-        .expect("correct_record");
-    assert!(corr.id > appended.id);
+        .expect_err("remote CORRECT must be rejected without a signed protocol");
+    assert!(correction
+        .to_string()
+        .contains("remote CORRECT is not supported"));
 
     let tables = backend.list_tables().expect("list_tables");
     assert!(tables
         .iter()
-        .any(|t| t.name == "orders" && t.record_count == 2));
+        .any(|t| t.name == "orders" && t.record_count == 1));
 
     let page = backend
         .read_page("orders", None, None, 50, 0)
         .expect("read_page");
-    assert_eq!(page.total_records, 2);
-    assert_eq!(page.records.len(), 2);
+    assert_eq!(page.total_records, 1);
+    assert_eq!(page.records.len(), 1);
     assert!(!page.records[0].is_correction);
-    assert!(page.records[1].is_correction);
-    assert_eq!(page.records[1].correction_of, Some(appended.id));
 
-    let fetched = backend.get_record(corr.id).expect("get_record");
-    assert_eq!(fetched.id, corr.id);
+    let fetched = backend.get_record(appended.id).expect("get_record");
+    assert_eq!(fetched.id, appended.id);
     assert_eq!(fetched.table, "orders");
 
     let history = backend.get_history(appended.id).expect("get_history");
-    assert_eq!(history.len(), 2);
+    assert_eq!(history.len(), 1);
 
     let verify = backend.verify(Some("orders")).expect("verify");
     assert!(verify.is_valid);
-    assert_eq!(verify.records_checked, 2);
+    assert_eq!(verify.records_checked, 1);
 
     let head = backend.get_tree_head().expect("get_tree_head");
-    assert!(head.tree_size >= 5);
+    assert!(head.tree_size >= 4);
 
     let proof = backend
         .get_inclusion_proof(appended.id)
@@ -104,7 +104,7 @@ fn test_remote_backend_end_to_end() {
     assert_eq!(proof.record_id, appended.id);
 
     let status = backend.get_status().expect("get_status");
-    assert!(status.record_count >= 5);
+    assert!(status.record_count >= 4);
     assert!(status.table_count >= 2);
 
     let grants = backend.list_access().expect("list_access");
@@ -114,7 +114,7 @@ fn test_remote_backend_end_to_end() {
         .execute_iql("COUNT FROM \"orders\"")
         .expect("execute_iql")
     {
-        QueryResult::Scalar(n) => assert!((n - 2.0).abs() < f64::EPSILON),
+        QueryResult::Scalar(n) => assert!((n - 1.0).abs() < f64::EPSILON),
         other => panic!("Expected Scalar(2), got {other:?}"),
     }
 

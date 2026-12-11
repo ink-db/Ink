@@ -35,3 +35,4 @@
 | [0032](./0032-read-only-integrity-verification.md) | Read-only integrity verification | 2026-12-10 | Storage / Security |
 | [0033](./0033-verify-append-challenge-before-signing.md) | Verify append challenges before signing | 2026-12-10 | Network / Security |
 | [0034](./0034-wire-tls-through-clients-and-restrict-plaintext-binds.md) | Wire TLS through clients and restrict plaintext binds | 2026-12-10 | Network / Security |
+| [0035](./0035-require-signed-query-writes-in-acl-databases.md) | Require signed query writes in ACL databases | 2026-12-11 | Access control / Security |

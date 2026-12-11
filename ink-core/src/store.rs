@@ -487,8 +487,13 @@ impl Store {
         validate_table_name(table)?;
         validate_data(data)?;
 
-        let id = self.meta.next_global_id;
+        let author = keypair
+            .map(|kp| kp.public_key())
+            .unwrap_or(ANONYMOUS_AUTHOR);
         let timestamp = now_micros();
+        self.ensure_writer_authorized(table, &author, timestamp)?;
+
+        let id = self.meta.next_global_id;
         let prev_hash = self
             .last_hash_per_table
             .get(table)
@@ -496,10 +501,6 @@ impl Store {
             .unwrap_or([0u8; 32]);
         let flags = 0u8;
         let correction_of: Option<u64> = None;
-
-        let author = keypair
-            .map(|kp| kp.public_key())
-            .unwrap_or(ANONYMOUS_AUTHOR);
 
         let record_hash = compute_record_hash(
             id,
@@ -615,6 +616,8 @@ impl Store {
         validate_table_name(table)?;
         validate_data(data)?;
 
+        self.ensure_writer_authorized(table, &author, assigned_timestamp)?;
+
         if assigned_id != self.meta.next_global_id {
             return Err(InkError::CorruptRecord {
                 offset: 0,
@@ -725,6 +728,11 @@ impl Store {
             .clone();
         let table = original_loc.table.clone();
         reject_reserved_table(&table)?;
+        let author = keypair
+            .map(|kp| kp.public_key())
+            .unwrap_or(ANONYMOUS_AUTHOR);
+        let timestamp = now_micros();
+        self.ensure_writer_authorized(&table, &author, timestamp)?;
 
         // Build correction payload: merge reason into the data JSON.
         let mut payload: serde_json::Value =
@@ -745,7 +753,6 @@ impl Store {
         validate_data(&merged)?;
 
         let id = self.meta.next_global_id;
-        let timestamp = now_micros();
         let prev_hash = self
             .last_hash_per_table
             .get(&table)
@@ -753,10 +760,6 @@ impl Store {
             .unwrap_or([0u8; 32]);
         let flags = FLAG_IS_CORRECTION;
         let correction_of = Some(original_id);
-
-        let author = keypair
-            .map(|kp| kp.public_key())
-            .unwrap_or(ANONYMOUS_AUTHOR);
 
         let record_hash = compute_record_hash(
             id,
@@ -919,6 +922,26 @@ impl Store {
                 offset: 0,
                 path: self.data_dir.display().to_string(),
                 reason: "database contains integrity errors; writes are disabled".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn ensure_writer_authorized(
+        &self,
+        table: &str,
+        author: &[u8; 32],
+        timestamp: i64,
+    ) -> Result<()> {
+        if table != SYSTEM_TABLE_ACCESS
+            && self.acl.is_configured()
+            && !self.acl.is_authorized(author, Role::Writer, table, timestamp)
+            && !self.acl.is_authorized(author, Role::Admin, table, timestamp)
+        {
+            return Err(InkError::AccessDenied {
+                key: hex::encode(author),
+                action: "signed write".to_string(),
+                table: table.to_string(),
             });
         }
         Ok(())
@@ -1774,6 +1797,33 @@ mod tests {
         store
             .revoke(&admin, subject.public_key(), None, vec!["*".into()], "done")
             .unwrap();
+    }
+
+    #[test]
+    fn acl_database_accepts_only_authorized_signed_data_writes() {
+        let dir = tempdir().unwrap();
+        let (mut store, admin) = Store::init_with_admin(dir.path(), None).unwrap();
+        let writer = Keypair::generate();
+        let unauthorized = Keypair::generate();
+        store
+            .grant(
+                &admin,
+                writer.public_key(),
+                "writer",
+                Role::Writer,
+                vec!["sales".into()],
+                None,
+            )
+            .unwrap();
+
+        assert!(store.append("sales", br#"{"amount":1}"#).is_err());
+        assert!(store
+            .append_signed("sales", br#"{"amount":1}"#, Some(&unauthorized))
+            .is_err());
+        let record = store
+            .append_signed("sales", br#"{"amount":1}"#, Some(&writer))
+            .unwrap();
+        assert_eq!(record.author, writer.public_key());
     }
 
     #[test]

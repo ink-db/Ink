@@ -8,7 +8,7 @@ use ink_core::{
     segment::now_micros,
     verify_inclusion, InclusionProof, Keypair, Store,
 };
-use ink_query::{query_authenticated, QueryResult};
+use ink_query::{query_authenticated_with_signer, QueryResult};
 use std::fs;
 use std::str::FromStr;
 
@@ -371,9 +371,15 @@ fn main() -> Result<()> {
                 .context("No query provided. Usage: ink query \"<IQL statement>\"")?;
 
             let caller_pub = keypair.as_ref().map(|k| k.public_key());
-            let result = query_authenticated(&mut store, &query_str, caller_pub.as_ref(), false)
-                .map_err(anyhow::Error::msg)
-                .context("Failed to execute query")?;
+            let result = query_authenticated_with_signer(
+                &mut store,
+                &query_str,
+                caller_pub.as_ref(),
+                keypair.as_ref(),
+                false,
+            )
+            .map_err(anyhow::Error::msg)
+            .context("Failed to execute query")?;
 
             match result {
                 QueryResult::Records(records) => {
