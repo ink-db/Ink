@@ -29,8 +29,8 @@ Include as much of the following as you can:
 - Environment (operating system, Rust version, relevant configuration)
 - A suggested fix, if you have one 
 
-[!NOTE]
-Do not include real private keys, passphrases, or production data.
+> [!NOTE]
+> Do not include real private keys, passphrases, or production data.
 ## Scope
 
 ### In scope
