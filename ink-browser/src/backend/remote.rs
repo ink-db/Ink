@@ -14,11 +14,12 @@ use ink_query::{
     VerifySummary as QueryVerifySummary,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Remote backend communicating with an `ink-server` daemon over IWP/1.0 TCP.
+/// Remote backend communicating with an `ink-server` daemon over IWP/2.0.
 pub struct RemoteBackend {
     runtime: tokio::runtime::Runtime,
     connection: Mutex<Connection>,
@@ -31,22 +32,20 @@ impl RemoteBackend {
         host: &str,
         port: u16,
         tls: bool,
+        tls_ca_path: Option<&Path>,
         keypair: Keypair,
     ) -> Result<Self, BackendError> {
-        if tls {
-            return Err(BackendError::Other(
-                "TLS 1.3 transport is not yet wired in this build; connect over a loopback/trusted network or TLS reverse proxy."
-                    .into(),
-            ));
-        }
-
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| BackendError::Other(format!("Failed to initialize async runtime: {e}")))?;
 
         let addr = format!("{host}:{port}");
-        let mut conn = runtime.block_on(Connection::connect(&addr, &keypair, None))?;
+        let mut conn = if tls {
+            runtime.block_on(Connection::connect_tls(&addr, &keypair, tls_ca_path, None))?
+        } else {
+            runtime.block_on(Connection::connect(&addr, &keypair, None))?
+        };
         let latency_ms = runtime
             .block_on(conn.ping())
             .ok()

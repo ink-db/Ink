@@ -1,4 +1,4 @@
-//! Strongly typed message definitions and wire conversions for IWP/1.0.
+//! Strongly typed message definitions and wire conversions for IWP/2.0.
 
 use crate::error::ProtoError;
 use crate::frame::{FrameType, RawFrame};
@@ -542,6 +542,8 @@ pub struct AppendChallengeMsg {
     pub timestamp_us: u64,
     /// Canonical BLAKE3 record hash to be signed by the author.
     pub canonical_record_hash: [u8; 32],
+    /// Previous hash in the table chain used to compute the canonical hash.
+    pub prev_hash: [u8; 32],
     /// Duration of the reservation lease in milliseconds.
     pub lease_duration_ms: u32,
 }
@@ -549,20 +551,21 @@ pub struct AppendChallengeMsg {
 impl AppendChallengeMsg {
     /// Encode into a `RawFrame`.
     pub fn to_frame(&self, stream_id: u32) -> Result<RawFrame, ProtoError> {
-        let mut payload = Vec::with_capacity(68);
+        let mut payload = Vec::with_capacity(100);
         payload.extend_from_slice(&self.lease_token);
         payload.extend_from_slice(&self.record_id.to_le_bytes());
         payload.extend_from_slice(&self.timestamp_us.to_le_bytes());
         payload.extend_from_slice(&self.canonical_record_hash);
+        payload.extend_from_slice(&self.prev_hash);
         payload.extend_from_slice(&self.lease_duration_ms.to_le_bytes());
         RawFrame::new(FrameType::AppendChallenge, 0, stream_id, payload)
     }
 
     /// Decode from payload bytes.
     pub fn from_payload(payload: &[u8]) -> Result<Self, ProtoError> {
-        if payload.len() != 68 {
+        if payload.len() != 100 {
             return Err(ProtoError::IncompletePayload {
-                expected: 68,
+                expected: 100,
                 actual: payload.len(),
             });
         }
@@ -590,13 +593,16 @@ impl AppendChallengeMsg {
         ]);
         let mut canonical_record_hash = [0u8; 32];
         canonical_record_hash.copy_from_slice(&payload[32..64]);
+        let mut prev_hash = [0u8; 32];
+        prev_hash.copy_from_slice(&payload[64..96]);
         let lease_duration_ms =
-            u32::from_le_bytes([payload[64], payload[65], payload[66], payload[67]]);
+            u32::from_le_bytes([payload[96], payload[97], payload[98], payload[99]]);
         Ok(Self {
             lease_token,
             record_id,
             timestamp_us,
             canonical_record_hash,
+            prev_hash,
             lease_duration_ms,
         })
     }
@@ -961,6 +967,7 @@ mod tests {
             record_id: 101,
             timestamp_us: 1700000000000000,
             canonical_record_hash: [5u8; 32],
+            prev_hash: [6u8; 32],
             lease_duration_ms: 2000,
         };
         let frame = append_chal.to_frame(1).unwrap();

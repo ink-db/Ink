@@ -238,6 +238,16 @@ pub fn execute_with_context(
     store: &mut Store,
     is_remote: bool,
 ) -> Result<QueryResult, String> {
+    execute_with_signer(stmt, store, is_remote, None)
+}
+
+/// Execute a statement, using the authenticated local session key for writes when present.
+pub fn execute_with_signer(
+    stmt: Statement,
+    store: &mut Store,
+    is_remote: bool,
+    session_signer: Option<&Keypair>,
+) -> Result<QueryResult, String> {
     match stmt {
         Statement::Append {
             table,
@@ -250,12 +260,18 @@ pub fn execute_with_context(
                         .to_string(),
                 );
             }
+            if is_remote && store.acl().is_configured() {
+                return Err(
+                    "Access denied: remote APPEND queries require the signed AppendInit/AppendCommit flow"
+                        .to_string(),
+                );
+            }
             let keypair = match signed_with {
                 Some(p) => Some(
                     Keypair::load_from_file(Path::new(&p))
                         .map_err(|e| format!("Failed to load key {p}: {e}"))?,
                 ),
-                None => None,
+                None => session_signer.cloned(),
             };
 
             let raw_data =
@@ -276,7 +292,13 @@ pub fn execute_with_context(
         } => {
             if is_remote && signed_with.is_some() {
                 return Err(
-                    "Access denied: SIGNED WITH is not permitted in remote queries; use AppendInit/AppendCommit"
+                    "Access denied: remote CORRECT is not supported; SIGNED WITH cannot be used remotely because IWP has no signed correction flow"
+                        .to_string(),
+                );
+            }
+            if is_remote {
+                return Err(
+                    "remote CORRECT is not supported because IWP has no signed correction flow"
                         .to_string(),
                 );
             }
@@ -285,7 +307,7 @@ pub fn execute_with_context(
                     Keypair::load_from_file(Path::new(&p))
                         .map_err(|e| format!("Failed to load key {p}: {e}"))?,
                 ),
-                None => None,
+                None => session_signer.cloned(),
             };
 
             let raw_data =
@@ -803,7 +825,17 @@ mod tests {
             Some(&alice_kp.public_key()),
             false,
         );
-        assert!(res_alice_write.is_ok());
+        assert!(res_alice_write.is_err());
+        assert!(res_alice_write.unwrap_err().contains("signed"));
+
+        let res_alice_signed_write = crate::query_authenticated_with_signer(
+            &mut store,
+            r#"APPEND TO "sales" { "amount": 100 }"#,
+            Some(&alice_kp.public_key()),
+            Some(&alice_kp),
+            false,
+        );
+        assert!(res_alice_signed_write.is_ok());
 
         let res_alice_read = crate::query_authenticated(
             &mut store,
@@ -828,6 +860,31 @@ mod tests {
             false,
         );
         assert!(res_bob_invoices.is_err());
+    }
+
+    #[test]
+    fn wildcard_writer_cannot_append_access_control_records() {
+        let dir = tempdir().unwrap();
+        let (mut store, admin) = Store::init_with_admin(dir.path(), None).unwrap();
+        let writer = Keypair::generate();
+        store
+            .grant(
+                &admin,
+                writer.public_key(),
+                "writer",
+                Role::Writer,
+                vec!["*".into()],
+                None,
+            )
+            .unwrap();
+
+        let result = crate::query_authenticated(
+            &mut store,
+            r#"APPEND TO "_ink_access" {"action":"GRANT","subject_key":"x","role":"admin"}"#,
+            Some(&writer.public_key()),
+            false,
+        );
+        assert!(result.is_err());
     }
 
     #[test]
@@ -882,5 +939,94 @@ mod tests {
         );
         assert!(res_correct.is_err());
         assert!(res_correct.unwrap_err().contains("SIGNED WITH"));
+    }
+
+    #[test]
+    fn local_authenticated_query_signs_with_session_key() {
+        let dir = tempdir().unwrap();
+        let (mut store, admin) = Store::init_with_admin(dir.path(), None).unwrap();
+        let writer = Keypair::generate();
+        store
+            .grant(
+                &admin,
+                writer.public_key(),
+                "writer",
+                Role::Writer,
+                vec!["sales".into()],
+                None,
+            )
+            .unwrap();
+
+        crate::query_authenticated_with_signer(
+            &mut store,
+            r#"APPEND TO "sales" { "amount": 1 }"#,
+            Some(&writer.public_key()),
+            Some(&writer),
+            false,
+        )
+        .unwrap();
+
+        let record = store.get_records_in_table("sales", None).unwrap().remove(0);
+        assert_eq!(record.author, writer.public_key());
+        ink_core::verify_signature(&record.author, &record.record_hash, &record.signature).unwrap();
+    }
+
+    #[test]
+    fn remote_correction_reports_missing_signed_protocol() {
+        let dir = tempdir().unwrap();
+        let (mut store, admin) = Store::init_with_admin(dir.path(), None).unwrap();
+        store
+            .grant(
+                &admin,
+                admin.public_key(),
+                "admin-writer",
+                Role::Writer,
+                vec!["sales".into()],
+                None,
+            )
+            .unwrap();
+        let original = store
+            .append_signed("sales", br#"{"amount":1}"#, Some(&admin))
+            .unwrap();
+
+        let result = crate::query_authenticated(
+            &mut store,
+            &format!(
+                "CORRECT record #{} WITH {{ \"amount\": 2 }}, reason: \"fix\"",
+                original.id
+            ),
+            Some(&admin.public_key()),
+            true,
+        );
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("remote CORRECT is not supported"));
+    }
+
+    #[test]
+    fn remote_acl_append_query_requires_signed_append_flow() {
+        let dir = tempdir().unwrap();
+        let (mut store, admin) = Store::init_with_admin(dir.path(), None).unwrap();
+        let writer = Keypair::generate();
+        store
+            .grant(
+                &admin,
+                writer.public_key(),
+                "writer",
+                Role::Writer,
+                vec!["sales".into()],
+                None,
+            )
+            .unwrap();
+        let records_before = store.status().record_count;
+
+        let result = crate::query_authenticated(
+            &mut store,
+            r#"APPEND TO "sales" { "amount": 1 }"#,
+            Some(&writer.public_key()),
+            true,
+        );
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("AppendInit/AppendCommit"));
+        assert_eq!(store.status().record_count, records_before);
     }
 }

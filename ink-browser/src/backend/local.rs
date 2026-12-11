@@ -130,7 +130,13 @@ impl Backend for LocalBackend {
             .lock()
             .map_err(|e| BackendError::Other(e.to_string()))?;
         let pubkey = self.keypair.public_key();
-        ink_query::query_authenticated(&mut st, query, Some(&pubkey), false)
+        ink_query::query_authenticated_with_signer(
+            &mut st,
+            query,
+            Some(&pubkey),
+            Some(&self.keypair),
+            false,
+        )
             .map_err(|e| BackendError::QueryFailed(e.to_string()))
     }
 

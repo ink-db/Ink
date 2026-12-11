@@ -7,7 +7,8 @@
 //! as the authoritative gatekeeper for statement execution.
 
 use crate::error::{InkError, Result};
-use crate::record::Record;
+use crate::record::{compute_record_hash, Record, FLAG_IS_CORRECTION};
+use crate::crypto::ANONYMOUS_AUTHOR;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::fmt;
@@ -166,6 +167,7 @@ impl RoleGrant {
 pub struct AclRegistry {
     /// Map from subject public key to list of active role grants.
     grants: HashMap<[u8; 32], Vec<RoleGrant>>,
+    initialized: bool,
 }
 
 impl AclRegistry {
@@ -173,6 +175,7 @@ impl AclRegistry {
     pub fn new() -> Self {
         Self {
             grants: HashMap::new(),
+            initialized: false,
         }
     }
 
@@ -185,12 +188,107 @@ impl AclRegistry {
             )));
         }
 
+        if record.flags & FLAG_IS_CORRECTION != 0 || record.correction_of.is_some() {
+            return Err(InkError::InvalidAccessRecord(format!(
+                "correction records are not permitted in _ink_access (record #{})",
+                record.id
+            )));
+        }
+        if record.author == ANONYMOUS_AUTHOR {
+            return Err(InkError::InvalidAccessRecord(format!(
+                "anonymous author in _ink_access record #{}",
+                record.id
+            )));
+        }
+        let computed_hash = compute_record_hash(
+            record.id,
+            record.timestamp,
+            &record.table,
+            &record.author,
+            record.flags,
+            record.correction_of,
+            &record.data,
+            &record.prev_hash,
+        );
+        if computed_hash != record.record_hash {
+            return Err(InkError::InvalidAccessRecord(format!(
+                "record #{} has an invalid record hash",
+                record.id
+            )));
+        }
+        crate::crypto::verify_signature(&record.author, &record.record_hash, &record.signature)
+            .map_err(|error| {
+                InkError::InvalidAccessRecord(format!(
+                    "record #{} has an invalid author signature: {error}",
+                    record.id
+                ))
+            })?;
+
         let action: AccessAction = serde_json::from_slice(&record.data).map_err(|e| {
             InkError::InvalidAccessRecord(format!(
                 "Failed to deserialize AccessAction from record #{}: {}",
                 record.id, e
             ))
         })?;
+
+        if !self.initialized {
+            let valid_genesis = record.id == 0
+                && matches!(
+                    &action,
+                    AccessAction::Grant {
+                        subject_key,
+                        role: Role::Admin,
+                        tables,
+                        expires_at: None,
+                        granted_by,
+                        ..
+                    } if *subject_key == record.author
+                        && *granted_by == record.author
+                        && tables.iter().any(|table| table == "*")
+                );
+            if !valid_genesis {
+                return Err(InkError::InvalidAccessRecord(
+                    "the first access record must be a self-signed genesis administrator grant".into(),
+                ));
+            }
+        } else if !self.is_admin(&record.author, record.timestamp) {
+            return Err(InkError::InvalidAccessRecord(format!(
+                "author of access record #{} was not an active administrator",
+                record.id
+            )));
+        }
+
+        match &action {
+            AccessAction::Grant { granted_by, .. } if *granted_by != record.author => {
+                return Err(InkError::InvalidAccessRecord(format!(
+                    "granted_by does not match author in record #{}",
+                    record.id
+                )));
+            }
+            AccessAction::Revoke { revoked_by, .. } if *revoked_by != record.author => {
+                return Err(InkError::InvalidAccessRecord(format!(
+                    "revoked_by does not match author in record #{}",
+                    record.id
+                )));
+            }
+            AccessAction::RotateKey {
+                approved_by_admin, ..
+            } if *approved_by_admin != record.author => {
+                return Err(InkError::InvalidAccessRecord(format!(
+                    "approved_by_admin does not match author in record #{}",
+                    record.id
+                )));
+            }
+            AccessAction::AuditSummary { signed_by_server, .. }
+                if *signed_by_server != record.author =>
+            {
+                return Err(InkError::InvalidAccessRecord(format!(
+                    "signed_by_server does not match author in record #{}",
+                    record.id
+                )));
+            }
+            _ => {}
+        }
 
         match action {
             AccessAction::Grant {
@@ -271,6 +369,8 @@ impl AclRegistry {
             }
         }
 
+        self.initialized = true;
+
         Ok(())
     }
 
@@ -321,6 +421,11 @@ impl AclRegistry {
         self.grants
             .iter()
             .any(|(k, _)| self.is_admin(k, now_micros))
+    }
+
+    /// Whether the registry has processed its genesis grant.
+    pub fn is_configured(&self) -> bool {
+        self.initialized
     }
 
     /// Returns a reference to the active grants map.
@@ -432,19 +537,48 @@ mod tests {
     use super::*;
     use crate::crypto::Keypair;
 
-    fn dummy_record(id: u64, timestamp: i64, data: Vec<u8>) -> Record {
+    fn signed_record(
+        id: u64,
+        timestamp: i64,
+        data: Vec<u8>,
+        signer: &Keypair,
+        prev_hash: [u8; 32],
+    ) -> Record {
+        let author = signer.public_key();
+        let record_hash = compute_record_hash(
+            id,
+            timestamp,
+            SYSTEM_TABLE_ACCESS,
+            &author,
+            0,
+            None,
+            &data,
+            &prev_hash,
+        );
         Record {
             id,
             timestamp,
             table: SYSTEM_TABLE_ACCESS.to_string(),
-            author: [1u8; 32],
+            author,
             data,
-            prev_hash: [0u8; 32],
-            record_hash: [0u8; 32],
-            signature: [0u8; 64],
+            prev_hash,
+            record_hash,
+            signature: signer.sign(&record_hash),
             flags: 0,
             correction_of: None,
         }
+    }
+
+    fn apply_genesis(acl: &mut AclRegistry, admin: &Keypair) -> Record {
+        let genesis = signed_record(
+            0,
+            1000,
+            create_genesis_admin_payload(&admin.public_key()),
+            admin,
+            [0u8; 32],
+        );
+        acl.apply_record(&genesis).unwrap();
+        genesis
     }
 
     #[test]
@@ -459,9 +593,15 @@ mod tests {
 
     #[test]
     fn test_genesis_admin_grant() {
-        let admin_key = [42u8; 32];
-        let payload = create_genesis_admin_payload(&admin_key);
-        let rec = dummy_record(0, 1000, payload);
+        let admin = Keypair::generate();
+        let admin_key = admin.public_key();
+        let rec = signed_record(
+            0,
+            1000,
+            create_genesis_admin_payload(&admin_key),
+            &admin,
+            [0u8; 32],
+        );
 
         let mut acl = AclRegistry::new();
         acl.apply_record(&rec).unwrap();
@@ -474,9 +614,11 @@ mod tests {
 
     #[test]
     fn test_grant_and_scope_and_expiration() {
-        let admin_key = [1u8; 32];
-        let user_key = [2u8; 32];
+        let admin = Keypair::generate();
+        let admin_key = admin.public_key();
+        let user_key = Keypair::generate().public_key();
         let mut acl = AclRegistry::new();
+        let genesis = apply_genesis(&mut acl, &admin);
 
         let grant_action = AccessAction::Grant {
             subject_key: user_key,
@@ -486,7 +628,13 @@ mod tests {
             expires_at: Some(5000),
             granted_by: admin_key,
         };
-        let rec = dummy_record(1, 1000, serde_json::to_vec(&grant_action).unwrap());
+        let rec = signed_record(
+            1,
+            1000,
+            serde_json::to_vec(&grant_action).unwrap(),
+            &admin,
+            genesis.record_hash,
+        );
         acl.apply_record(&rec).unwrap();
 
         // Authorized on "sales" before expiration
@@ -499,8 +647,10 @@ mod tests {
 
     #[test]
     fn test_auditor_satisfies_reader_everywhere() {
-        let auditor_key = [9u8; 32];
+        let admin = Keypair::generate();
+        let auditor_key = Keypair::generate().public_key();
         let mut acl = AclRegistry::new();
+        let genesis = apply_genesis(&mut acl, &admin);
 
         let grant_action = AccessAction::Grant {
             subject_key: auditor_key,
@@ -508,9 +658,15 @@ mod tests {
             role: Role::Auditor,
             tables: vec!["*".to_string()],
             expires_at: None,
-            granted_by: [1u8; 32],
+            granted_by: admin.public_key(),
         };
-        let rec = dummy_record(1, 1000, serde_json::to_vec(&grant_action).unwrap());
+        let rec = signed_record(
+            1,
+            1000,
+            serde_json::to_vec(&grant_action).unwrap(),
+            &admin,
+            genesis.record_hash,
+        );
         acl.apply_record(&rec).unwrap();
 
         // Auditor satisfies reader on any table
@@ -522,8 +678,10 @@ mod tests {
 
     #[test]
     fn test_revocation() {
-        let user_key = [3u8; 32];
+        let admin = Keypair::generate();
+        let user_key = Keypair::generate().public_key();
         let mut acl = AclRegistry::new();
+        let genesis = apply_genesis(&mut acl, &admin);
 
         // Grant writer
         let grant = AccessAction::Grant {
@@ -532,10 +690,16 @@ mod tests {
             role: Role::Writer,
             tables: vec!["sales".to_string(), "orders".to_string()],
             expires_at: None,
-            granted_by: [1u8; 32],
+            granted_by: admin.public_key(),
         };
-        acl.apply_record(&dummy_record(1, 1000, serde_json::to_vec(&grant).unwrap()))
-            .unwrap();
+        let grant_rec = signed_record(
+            1,
+            1000,
+            serde_json::to_vec(&grant).unwrap(),
+            &admin,
+            genesis.record_hash,
+        );
+        acl.apply_record(&grant_rec).unwrap();
         assert!(acl.is_authorized(&user_key, Role::Writer, "sales", 1500));
 
         // Revoke "sales" table only
@@ -544,12 +708,14 @@ mod tests {
             role: Some(Role::Writer),
             tables: vec!["sales".to_string()],
             reason: "role changed".to_string(),
-            revoked_by: [1u8; 32],
+            revoked_by: admin.public_key(),
         };
-        acl.apply_record(&dummy_record(
+        acl.apply_record(&signed_record(
             2,
             2000,
             serde_json::to_vec(&revoke_sales).unwrap(),
+            &admin,
+            grant_rec.record_hash,
         ))
         .unwrap();
 
@@ -562,7 +728,9 @@ mod tests {
     fn test_key_rotation() {
         let old_kp = Keypair::generate();
         let new_kp = Keypair::generate();
+        let admin = Keypair::generate();
         let mut acl = AclRegistry::new();
+        let genesis = apply_genesis(&mut acl, &admin);
 
         // Grant old key
         let grant = AccessAction::Grant {
@@ -571,10 +739,16 @@ mod tests {
             role: Role::Writer,
             tables: vec!["sales".to_string()],
             expires_at: None,
-            granted_by: [1u8; 32],
+            granted_by: admin.public_key(),
         };
-        acl.apply_record(&dummy_record(1, 1000, serde_json::to_vec(&grant).unwrap()))
-            .unwrap();
+        let grant_rec = signed_record(
+            1,
+            1000,
+            serde_json::to_vec(&grant).unwrap(),
+            &admin,
+            genesis.record_hash,
+        );
+        acl.apply_record(&grant_rec).unwrap();
         assert!(acl.is_authorized(&old_kp.public_key(), Role::Writer, "sales", 1500));
 
         // Rotate
@@ -588,10 +762,16 @@ mod tests {
             old_key: old_kp.public_key(),
             new_key: new_kp.public_key(),
             signed_by_old: sig,
-            approved_by_admin: [1u8; 32],
+            approved_by_admin: admin.public_key(),
         };
-        acl.apply_record(&dummy_record(2, 2000, serde_json::to_vec(&rotate).unwrap()))
-            .unwrap();
+        acl.apply_record(&signed_record(
+            2,
+            2000,
+            serde_json::to_vec(&rotate).unwrap(),
+            &admin,
+            grant_rec.record_hash,
+        ))
+        .unwrap();
 
         // Old key no longer authorized, new key authorized!
         assert!(!acl.is_authorized(&old_kp.public_key(), Role::Writer, "sales", 2500));
@@ -600,7 +780,8 @@ mod tests {
 
     #[test]
     fn test_historical_authorization() {
-        let user_key = [5u8; 32];
+        let admin = Keypair::generate();
+        let user_key = Keypair::generate().public_key();
         let mut records = Vec::new();
 
         // Record 1: Grant writer
@@ -610,9 +791,22 @@ mod tests {
             role: Role::Writer,
             tables: vec!["sales".to_string()],
             expires_at: None,
-            granted_by: [1u8; 32],
+            granted_by: admin.public_key(),
         };
-        records.push(dummy_record(1, 1000, serde_json::to_vec(&grant).unwrap()));
+        records.push(signed_record(
+            0,
+            500,
+            create_genesis_admin_payload(&admin.public_key()),
+            &admin,
+            [0u8; 32],
+        ));
+        records.push(signed_record(
+            1,
+            1000,
+            serde_json::to_vec(&grant).unwrap(),
+            &admin,
+            records[0].record_hash,
+        ));
 
         // Record 2: Revoke writer
         let revoke = AccessAction::Revoke {
@@ -620,9 +814,15 @@ mod tests {
             role: None,
             tables: vec!["*".to_string()],
             reason: "left company".to_string(),
-            revoked_by: [1u8; 32],
+            revoked_by: admin.public_key(),
         };
-        records.push(dummy_record(2, 3000, serde_json::to_vec(&revoke).unwrap()));
+        records.push(signed_record(
+            2,
+            3000,
+            serde_json::to_vec(&revoke).unwrap(),
+            &admin,
+            records[1].record_hash,
+        ));
 
         // At record #1 (t=1500), Dave WAS authorized
         let auth_at_1 =

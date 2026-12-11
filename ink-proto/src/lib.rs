@@ -1,4 +1,4 @@
-//! Binary wire protocol codec and frame definitions for the Ink database (IWP/1.0).
+//! Binary wire protocol codec and frame definitions for the Ink database (IWP/2.0).
 
 pub mod codec;
 pub mod error;

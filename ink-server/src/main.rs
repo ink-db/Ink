@@ -8,7 +8,7 @@ use ink_core::{
     segment::now_micros,
     verify_inclusion, InclusionProof, Keypair, Store,
 };
-use ink_query::{query_authenticated, QueryResult};
+use ink_query::{query_authenticated_with_signer, QueryResult};
 use std::fs;
 use std::str::FromStr;
 
@@ -296,7 +296,7 @@ fn main() -> Result<()> {
         }
 
         Commands::Verify(cmd) => {
-            let store = Store::open(&args.dir)
+            let store = Store::open_for_verification(&args.dir)
                 .with_context(|| format!("Failed to open database at {:?}", args.dir))?;
 
             let result = if let Some(table) = cmd.table {
@@ -371,9 +371,15 @@ fn main() -> Result<()> {
                 .context("No query provided. Usage: ink query \"<IQL statement>\"")?;
 
             let caller_pub = keypair.as_ref().map(|k| k.public_key());
-            let result = query_authenticated(&mut store, &query_str, caller_pub.as_ref(), false)
-                .map_err(anyhow::Error::msg)
-                .context("Failed to execute query")?;
+            let result = query_authenticated_with_signer(
+                &mut store,
+                &query_str,
+                caller_pub.as_ref(),
+                keypair.as_ref(),
+                false,
+            )
+            .map_err(anyhow::Error::msg)
+            .context("Failed to execute query")?;
 
             match result {
                 QueryResult::Records(records) => {
@@ -632,6 +638,7 @@ fn main() -> Result<()> {
                 }
                 (None, None) => None,
             };
+            cli::validate_serve_transport(&cmd.bind, tls_config.is_some(), cmd.insecure_plaintext)?;
 
             let store = Store::open(&args.dir)
                 .with_context(|| format!("Failed to open database at {:?}", args.dir))?;
@@ -653,8 +660,14 @@ fn main() -> Result<()> {
                 .enable_all()
                 .build()
                 .context("Failed to build Tokio runtime")?;
-            rt.block_on(ink_client::run_shell(&cmd.host, &keypair, None))
-                .map_err(|e| anyhow::anyhow!("Shell error: {}", e))?;
+            rt.block_on(ink_client::run_shell(
+                &cmd.host,
+                &keypair,
+                None,
+                cmd.tls,
+                cmd.tls_ca.as_deref(),
+            ))
+            .map_err(|e| anyhow::anyhow!("Shell error: {}", e))?;
         }
     }
 

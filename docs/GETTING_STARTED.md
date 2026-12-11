@@ -189,10 +189,16 @@ Ink supports client-server operations over the binary Ink Wire Protocol (IWP).
 
 ### Starting the TCP Server
 
-Start `ink-server` listening on a TCP address (default `0.0.0.0:7777`):
+Start `ink-server` listening on loopback (default `127.0.0.1:7777`):
 
 ```sh
 cargo run -p ink-server --bin ink -- --dir ./data serve --bind 127.0.0.1:7777
+```
+
+For a remote listener, configure a PEM certificate and key. The server refuses an externally reachable plaintext bind unless `--insecure-plaintext` is supplied explicitly.
+
+```sh
+cargo run -p ink-server --bin ink -- --dir ./data serve --bind 0.0.0.0:7777 --tls-cert server.pem --tls-key server-key.pem
 ```
 
 ### Connecting with the Interactive Shell (`ink connect`)
@@ -201,6 +207,12 @@ In a separate terminal, launch the interactive shell (`ink-client` shell via `in
 
 ```sh
 cargo run -p ink-server --bin ink -- connect --host 127.0.0.1:7777 --key admin.key
+```
+
+For TLS, add `--tls`; pass `--tls-ca ca.pem` when the server certificate uses a private CA. Certificate validation remains enabled.
+
+```sh
+cargo run -p ink-server --bin ink -- connect --host db.example:7777 --key admin.inkkey --tls --tls-ca ca.pem
 ```
 
 Once connected, the shell provides an interactive prompt with history and command completion:

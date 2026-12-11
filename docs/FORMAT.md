@@ -100,7 +100,7 @@ The current implementation writes format version `0` and rejects a database with
 
 ## Access registry records
 
-Role grants and revocations are append-only records in the reserved `_ink_access` table. Payloads are JSON tagged by `action`. A grant contains the subject key, label, role, table scopes, optional expiration, and granting administrator key. A revocation contains the subject key, optional role scope, table scope, reason, and revoking administrator key. The genesis administrator grant is the initial registry record.
+Role grants and revocations are append-only records in the reserved `_ink_access` table. Generic record write paths reject names beginning with `_ink_`; registry writes are produced by the dedicated bootstrap, grant, and revoke methods. Payloads are JSON tagged by `action`. A grant contains the subject key, label, role, table scopes, optional expiration, and granting administrator key. A revocation contains the subject key, optional role scope, table scope, reason, and revoking administrator key. The genesis administrator grant is the initial registry record.
 
 ## Encrypted client key file
 

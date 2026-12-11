@@ -30,3 +30,9 @@
 | [0026](./0026-remote-backend-e2e-and-correction-metadata.md) | RemoteBackend E2E integration and correction metadata | 2026-12-06 | Desktop / Network / Testing |
 | [0027](./0027-ink-builder-release-workflow.md) | Ink Builder multi-platform release workflow | 2026-12-06 | Maintenance / CI |
 | [0028](./0028-storage-read-batching-and-query-fastpaths.md) | Segment handle reuse, single-buffer reads, and O(1) query fast paths | 2026-12-06 | Storage / Query |
+| [0030](./0030-reserved-access-table-write-protection.md) | Reserved access table write protection | 2026-12-10 | Access control |
+| [0031](./0031-validate-access-registry-replay.md) | Validate access registry replay | 2026-12-10 | Access control / Security |
+| [0032](./0032-read-only-integrity-verification.md) | Read-only integrity verification | 2026-12-10 | Storage / Security |
+| [0033](./0033-verify-append-challenge-before-signing.md) | Verify append challenges before signing | 2026-12-10 | Network / Security |
+| [0034](./0034-wire-tls-through-clients-and-restrict-plaintext-binds.md) | Wire TLS through clients and restrict plaintext binds | 2026-12-10 | Network / Security |
+| [0035](./0035-require-signed-query-writes-in-acl-databases.md) | Require signed query writes in ACL databases | 2026-12-11 | Access control / Security |

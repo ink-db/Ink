@@ -2,7 +2,7 @@
 
 use crate::error::ClientError;
 use futures_util::{SinkExt, StreamExt};
-use ink_core::Keypair;
+use ink_core::{compute_record_hash, Keypair};
 use ink_proto::{
     compute_auth_digest, AppendChallengeMsg, AppendCommitMsg, AppendInitMsg, AuthFailMsg,
     AuthOkMsg, AuthRespMsg, ChallengeMsg, ErrorCode, FrameCodec, FrameType, HeartbeatPingMsg,
@@ -421,8 +421,24 @@ impl Connection {
 
         let chal = AppendChallengeMsg::from_payload(&challenge_frame.payload)?;
 
+        let locally_computed_hash = compute_record_hash(
+            chal.record_id,
+            chal.timestamp_us as i64,
+            table,
+            &self.keypair.public_key(),
+            0,
+            None,
+            json_data.as_bytes(),
+            &chal.prev_hash,
+        );
+        if locally_computed_hash != chal.canonical_record_hash {
+            return Err(ClientError::QueryFailed(
+                "server append challenge does not match the requested record".to_string(),
+            ));
+        }
+
         // Step 3: Sign canonical record hash locally with author key
-        let signature = self.keypair.sign(&chal.canonical_record_hash);
+        let signature = self.keypair.sign(&locally_computed_hash);
 
         // Step 4: Send APPEND_COMMIT
         let commit_msg = AppendCommitMsg {
@@ -442,7 +458,7 @@ impl Connection {
                 FrameType::QueryComplete => {
                     return Ok(ClientAppendResult {
                         record_id: chal.record_id,
-                        record_hash: hex::encode(chal.canonical_record_hash),
+                        record_hash: hex::encode(locally_computed_hash),
                         timestamp_us: chal.timestamp_us,
                     });
                 }
@@ -555,5 +571,54 @@ impl Connection {
         }
 
         Ok(start.elapsed())
+    }
+}
+
+#[cfg(test)]
+mod append_challenge_tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use ink_proto::AppendChallengeMsg;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn malicious_server_hash_does_not_receive_a_signature() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let keypair = Keypair::generate();
+        let client_keypair = keypair.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut framed = Framed::new(ClientStream::Plain(stream), FrameCodec::new());
+            let init = framed.next().await.unwrap().unwrap();
+            assert_eq!(init.header.frame_type, FrameType::AppendInit);
+            let challenge = AppendChallengeMsg {
+                lease_token: [7; 16],
+                record_id: 42,
+                timestamp_us: 1_700_000_000_000_000,
+                canonical_record_hash: [9; 32],
+                prev_hash: [0; 32],
+                lease_duration_ms: 2_000,
+            };
+            framed.send(challenge.to_frame(init.header.stream_id).unwrap()).await.unwrap();
+            timeout(Duration::from_millis(150), framed.next()).await
+        });
+
+        let stream = TcpStream::connect(address).await.unwrap();
+        let mut connection = Connection {
+            framed: Framed::new(ClientStream::Plain(stream), FrameCodec::new()),
+            keypair: client_keypair,
+            session_id: [0; 16],
+            database_id: [0; 16],
+            roles: Vec::new(),
+            next_stream_id: 1,
+        };
+        let result = connection
+            .append("sales", "{\"amount\":100}")
+            .await;
+        assert!(result.is_err(), "client must reject a server-selected hash");
+        let server_result = server.await.unwrap();
+        assert!(server_result.is_err(), "server timed out waiting for a signature");
     }
 }

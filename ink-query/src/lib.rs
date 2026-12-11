@@ -25,7 +25,7 @@ pub use evaluator::{
 };
 pub use parser::Parser;
 
-use ink_core::Store;
+use ink_core::{Keypair, Store};
 
 /// Parse an IQL query string and execute it against an open database `Store` without credentials.
 ///
@@ -45,7 +45,20 @@ pub fn query_authenticated(
     caller_key: Option<&[u8; 32]>,
     is_remote: bool,
 ) -> Result<QueryResult, String> {
+    query_authenticated_with_signer(store, query_str, caller_key, None, is_remote)
+}
+
+/// Execute an authenticated local query and sign any resulting writes with the session key.
+///
+/// Remote calls use the signed append protocol instead of carrying a local signing key.
+pub fn query_authenticated_with_signer(
+    store: &mut Store,
+    query_str: &str,
+    caller_key: Option<&[u8; 32]>,
+    session_signer: Option<&Keypair>,
+    is_remote: bool,
+) -> Result<QueryResult, String> {
     let statement: Statement = Parser::parse_str(query_str)?;
     authorize_statement(&statement, store, caller_key)?;
-    execute_with_context(statement, store, is_remote)
+    evaluator::execute_with_signer(statement, store, is_remote, session_signer)
 }

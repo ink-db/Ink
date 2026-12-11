@@ -7,6 +7,7 @@ use comfy_table::{Cell, Color, Row, Table};
 use ink_core::Keypair;
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
+use std::path::Path;
 use std::path::PathBuf;
 
 /// Run the interactive CLI shell session connected to an Ink database server.
@@ -14,9 +15,15 @@ pub async fn run_shell(
     addr: &str,
     keypair: &Keypair,
     server_cert_hash: Option<[u8; 32]>,
+    tls: bool,
+    tls_ca: Option<&Path>,
 ) -> Result<(), ClientError> {
     println!("Connecting to Ink server at {}...", addr);
-    let mut conn = Connection::connect(addr, keypair, server_cert_hash).await?;
+    let mut conn = if tls {
+        Connection::connect_tls(addr, keypair, tls_ca, server_cert_hash).await?
+    } else {
+        Connection::connect(addr, keypair, server_cert_hash).await?
+    };
 
     let pubkey_hex = hex::encode(keypair.public_key());
     let db_id_hex = hex::encode(conn.database_id());

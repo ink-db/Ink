@@ -1,4 +1,4 @@
-//! Low-level frame types and binary serialization for IWP/1.0.
+//! Low-level frame types and binary serialization for IWP/2.0.
 
 use crate::error::ProtoError;
 use crc32fast::Hasher;
@@ -7,7 +7,7 @@ use crc32fast::Hasher;
 pub const MAGIC: [u8; 3] = [0x49, 0x4E, 0x4B];
 
 /// Current supported wire protocol version.
-pub const CURRENT_VERSION: u8 = 1;
+pub const CURRENT_VERSION: u8 = 2;
 
 /// Fixed size of the IWP frame header in bytes.
 pub const HEADER_SIZE: usize = 18;
@@ -24,7 +24,7 @@ pub const FLAG_EOS: u8 = 0x01;
 /// Frame Flag: Payload data is compressed.
 pub const FLAG_COMPRESSED: u8 = 0x02;
 
-/// Frame type identifiers in the IWP/1.0 specification.
+/// Frame type identifiers in the IWP/2.0 specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FrameType {
@@ -137,7 +137,7 @@ impl FrameType {
 pub struct FrameHeader {
     /// 3-byte magic ASCII prefix ("INK").
     pub magic: [u8; 3],
-    /// Protocol version (must equal 1).
+    /// Protocol version (must equal 2).
     pub version: u8,
     /// Type of frame.
     pub frame_type: FrameType,

@@ -1,4 +1,4 @@
-//! TCP Server Daemon for Ink Wire Protocol (IWP/1.0).
+//! TCP Server Daemon for Ink Wire Protocol (IWP/2.0).
 
 use anyhow::{Context, Result};
 use ed25519_dalek::{Verifier, VerifyingKey};
@@ -457,7 +457,7 @@ impl TcpDaemon {
             .with_context(|| format!("Failed to bind TCP listener to {}", self.bind_addr))?;
 
         println!("Ink TCP server listening on {}", self.bind_addr);
-        println!("  Wire Protocol:  IWP/1.0");
+        println!("  Wire Protocol:  IWP/2.0");
         println!("  TLS:            {}", if self.tls.is_some() { "enabled" } else { "disabled" });
         println!("  Max Unauth:     {}", self.max_unauth_conns);
 
@@ -650,6 +650,18 @@ async fn handle_client(
                         );
                         let (error_code, reason) = if err_str.contains("Access denied") {
                             (ErrorCode::AccessDenied.as_u16(), "Access denied".to_string())
+                        } else if err_str.contains("remote CORRECT is not supported") {
+                            (
+                                ErrorCode::QueryExecFailed.as_u16(),
+                                "remote CORRECT is not supported because IWP has no signed correction flow"
+                                    .to_string(),
+                            )
+                        } else if err_str.contains("remote APPEND queries require") {
+                            (
+                                ErrorCode::QueryExecFailed.as_u16(),
+                                "remote APPEND queries require the signed AppendInit/AppendCommit flow"
+                                    .to_string(),
+                            )
                         } else {
                             (
                                 ErrorCode::QueryExecFailed.as_u16(),
@@ -664,6 +676,16 @@ async fn handle_client(
 
             FrameType::AppendInit => {
                 let init = AppendInitMsg::from_payload(&frame.payload)?;
+
+                if init.table_name.starts_with("_ink_") {
+                    let fail = AuthFailMsg {
+                        error_code: ErrorCode::AccessDenied.as_u16(),
+                        reason: "Access denied: writes to reserved system tables are not allowed"
+                            .into(),
+                    };
+                    framed.send(fail.to_frame(stream_id)?).await?;
+                    continue;
+                }
 
                 let st = store.read().await;
                 let now = now_micros();
@@ -763,6 +785,7 @@ async fn handle_client(
                     record_id: next_id,
                     timestamp_us: now as u64,
                     canonical_record_hash,
+                    prev_hash,
                     lease_duration_ms: 2000,
                 };
                 framed.send(chal.to_frame(stream_id)?).await?;
